@@ -52,7 +52,7 @@ h1 a {
 
 h1 em {
   display: block;
-  padding: .09em .08em .12em 0;
+  padding: .15em .08em .12em 0;
   color: var(--accent);
 }
 
@@ -168,7 +168,7 @@ a:focus-visible {
 
 @media (max-width: 42rem) {
   main { grid-template-columns: 17% minmax(0, 1fr); }
-  h1 { font-size: clamp(3.1rem, 12.6vw, 5rem); }
+  h1 { font-size: clamp(2.75rem, 12.6vw, 5rem); }
   .illustration { top: 52%; left: 12%; width: 67vw; opacity: .25; }
 }
 
