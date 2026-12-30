@@ -1,0 +1,40 @@
+namespace blutdoc
+
+test "Typst writes headings, nested lists, quotes, code, and inline spans" {
+    let source = "# Field notes\n\nA *brief* report with **important** findings, `literal text`, and a [reference](https://example.org).\n\n## Field notes\n\n- One\n- Two\n  - Two A\n  - Two B\n\n3. Three\n4. Four\n\n> A quotation.\n>\n> > A nested quotation.\n\n~~~text\n<&>\n~~~\n"
+    let expected = "= Field notes\n<field-notes>\nA #emph[brief] report with #strong[important] findings, `literal text`, and a #link(\"https://example.org\")[reference].\n\n== Field notes\n<field-notes-1>\n- One\n- Two\n  - Two A\n  - Two B\n\n#block[\n#set enum(numbering: \"1.\", start: 3)\n+ Three\n+ Four\n]\n\n#quote(block: true)[\nA quotation.\n\n#quote(block: true)[\nA nested quotation.\n]\n]\n\n```text\n<&>\n```\n"
+    assert write_typst(read_document(source, true), true, false, Map.new()) == expected
+}
+
+test "Typst writes aligned tables and captioned figures" {
+    let source = "| Left | Center | Right |\n| :--- | :----: | ----: |\n| *east* | `x|y` | 12 |\n| west | none | 42 |\n\n![A fox](fox.png \"Field photo\")\n"
+    let expected = "#figure(\n  align(center)[#table(\n    columns: 3,\n    align: (left,center,right,),\n    table.header([Left], [Center], [Right],),\n    table.hline(),\n    [#emph[east]], [`x|y`], [12],\n    [west], [none], [42],\n  )]\n  , kind: table\n  )\n\n#figure(image(\"fox.png\", alt: \"A fox\"),\n  caption: [\n    A fox\n  ]\n)\n"
+    assert write_typst(read_document(source, true), true, false, Map.new()) == expected
+}
+
+test "Typst escapes markup syntax and supports generated content in standalone output" {
+    let metadata: Map<str, str> = Map.new()
+    metadata.insert("title", "Research & **notes**")
+    metadata.insert("author", "Ada")
+    let source = "# Topic\n\nSpecial # $$ @ [ ] < > _ \\* and café... 🚀. [Jump](#topic)\n\n---"
+    let expected = "Special \\# \\$$ \\@ \\[ \\] \\< \\> \\_ \\* and café… 🚀. #link(<topic>)[Jump]"
+    let result = write_typst(read_document(source, true), true, true, metadata)
+    assert result.contains(expected)
+    assert result.contains("#let divider()")
+    assert result.contains("Research & #strong[notes]")
+    assert result.contains("#set document(author: \"Ada\")")
+}
+
+test "Typst renders Markdown footnotes in native syntax" {
+    let source = "A note here.[^k] Again [^k].\n\n[^k]: One *paragraph*.\n\n    A second paragraph.\n"
+    let notes = NoteState {}
+    let content = extract_notes(source, mut notes)
+    let expected = "A note here.#footnote[One #emph[paragraph].\n\nA second paragraph.] Again #footnote[One #emph[paragraph].\n\nA second paragraph.].\n"
+    assert write_typst_document(read_document(content, true), true, false, Map.new(), notes) == expected
+}
+
+test "Typst omits fenced language labels when syntax highlighting is disabled" {
+    let blocks = read_document("> ~~~text\n> sample\n> ~~~", true)
+    let expected = "#quote(block: true)[\n```\nsample\n```\n]\n"
+    assert write_typst_config(blocks, true, false, Map.new(), NoteState {}, false) == expected
+}

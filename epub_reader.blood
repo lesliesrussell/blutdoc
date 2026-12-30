@@ -1,0 +1,101 @@
+namespace blutdoc
+
+fn epub_collect(nodes: Vec<HtmlNode>, element: str, mut collected: Vec<HtmlNode>) {
+    for node in nodes {
+        if node.name == element { collected.push(node.clone()) }
+        else { epub_collect(node.children, element, mut collected) }
+    }
+}
+
+fn epub_xml_nodes(text: str, element: str) -> Vec<HtmlNode> {
+    let pos: u64 = 0
+    let open: Vec<str> = []
+    let roots = html_nodes(text, mut pos, mut open)
+    let collected: Vec<HtmlNode> = []
+    epub_collect(roots, element, mut collected)
+    collected
+}
+
+fn read_epub(archive: [u8], mut metadata: Map<str, str>, destination: str) -> Vec<Block>
+    needs { std.sys.Fs } fails { UsageError, std.sys.IoError } {
+    let media = EpubExtraction { directory: destination.clone() }
+    let container = read_zip_text(archive, "META-INF/container.xml")?
+    let rootfiles = epub_xml_nodes(container, "rootfile")
+    if rootfiles.is_empty() { fail UsageError { message: "EPUB package path is missing" } }
+    let package_path = html_attribute(rootfiles[0], "full-path")
+    let package = read_zip_text(archive, package_path)?
+    let package_dir = std.path.parent(package_path) ?? "."
+    let manifest: Map<str, str> = Map.new()
+    for item in epub_xml_nodes(package, "item") {
+        let id = html_attribute(item, "id")
+        let href = html_attribute(item, "href").replace("%20", " ")
+        if !id.is_empty() && !href.is_empty() { manifest.insert(move id, move href) }
+    }
+    epub_metadata_fields(package, mut metadata)
+    let blocks: Vec<Block> = []
+    for entry in epub_xml_nodes(package, "itemref") {
+        let id = html_attribute(entry, "idref")
+        let path = manifest.get(id) ?? ""
+        if path.is_empty() { fail UsageError { message: "EPUB spine item '$id' is absent from the manifest" } }
+        let member = std.path.normalize(std.path.join(package_dir, path))
+        let chapter = read_zip_text(archive, member)?
+        let parsed = epub_chapter_blocks(chapter, member, archive, mut media)?
+        for block in move parsed { blocks.push(move block) }
+    }
+    blocks
+}
+
+fn epub_metadata_fields(package: str, mut metadata: Map<str, str>) {
+    for field in ["title", "language", "creator", "identifier"] {
+        let entries = epub_xml_nodes(package, "dc:$field")
+        if entries.is_empty() { continue }
+        let value = ""
+        html_text_content(entries[0], mut value)
+        let name = if field == "creator" { "author" } else if field == "language" { "lang" } else { field.clone() }
+        metadata.insert(move name, value.trim())
+    }
+}
+
+struct EpubExtraction {
+    directory: str,
+    files: Map<str, str> = Map.new(),
+    next_id: u64 = 1,
+}
+
+fn epub_extract_nodes(mut nodes: Vec<HtmlNode>, archive: [u8], base: str, mut media: EpubExtraction)
+    needs { std.sys.Fs } fails { UsageError, std.sys.IoError } {
+    for node in mut nodes {
+        if node.name == "img" {
+            let url = html_attribute(node, "src")
+            if !url.is_empty() && !url.starts_with("/") && !url.starts_with("data:") && !url.contains("://") {
+                let source = std.path.normalize(std.path.join(base, url.replace("%20", " ")))
+                let cached = media.files.get(source) ?? ""
+                let disk = if cached.is_empty() { epub_extract_image(archive, source, mut media)? } else { move cached }
+                if !disk.is_empty() { node.attributes.insert("src", move disk) }
+            }
+        }
+        epub_extract_nodes(mut node.children, archive, base, mut media)?
+    }
+}
+
+fn epub_extract_image(archive: [u8], source: str, mut media: EpubExtraction) -> str
+    needs { std.sys.Fs } fails { UsageError, std.sys.IoError } {
+    let .Some((extension, _)) = epub_image_type(source) else { return "" }
+    let .Some(bytes) = read_zip_member(archive, source)? else { return "" }
+    std.sys.Fs.make_dir_all(media.directory)?
+    let path = save_media_file(media.directory, media.next_id, extension, bytes)?
+    media.next_id = media.next_id + 1
+    media.files.insert(source.clone(), path.clone())
+    path
+}
+
+fn epub_chapter_blocks(chapter: str, path: str, archive: [u8], mut media: EpubExtraction) -> Vec<Block>
+    needs { std.sys.Fs } fails { UsageError, std.sys.IoError } {
+    if media.directory.is_empty() { return read_html(chapter) }
+    let i: u64 = 0
+    let open: Vec<str> = []
+    let nodes = html_nodes(chapter, mut i, mut open)
+    let base = std.path.parent(path) ?? "."
+    epub_extract_nodes(mut nodes, archive, base, mut media)?
+    html_blocks(nodes)
+}

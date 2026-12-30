@@ -1,0 +1,381 @@
+namespace blutdoc
+
+struct CitationState {
+    enabled: bool = false,
+    entries: Map<str, BibEntry> = Map.new(),
+    cited: Set<str> = Set.new(),
+    order: Vec<str> = [],
+    style: Option<CslStyle> = .None,
+    missing: Set<str> = Set.new(),
+    all: bool = false,
+    suppress: bool = false,
+    heading: str = "",
+}
+
+struct CitePart {
+    id: str,
+    prefix: str,
+    locator: str,
+    omit_author: bool,
+}
+
+fn citation_key_byte(byte: u8) -> bool {
+    std.text.is_ascii_alpha(byte) || std.text.is_ascii_digit(byte) || byte >= 128 ||
+        byte == 45 || byte == 95 || byte == 46 || byte == 58 || byte == 47 ||
+        byte == 43 || byte == 35 || byte == 36 || byte == 37 || byte == 38 || byte == 63
+}
+
+fn cite_key_end(text: str, start: u64) -> u64 {
+    let end = start
+    while end < text.len() && citation_key_byte(text.byte(end)) { end = end + 1 }
+    while end > start && (text.byte(end - 1) == 46 || text.byte(end - 1) == 58 || text.byte(end - 1) == 63) {
+        end = end - 1
+    }
+    end
+}
+
+fn citation_part(text: str) -> Option<CitePart> {
+    let at = text.find("@") ?? text.len()
+    if at == text.len() { return .None }
+    let end = cite_key_end(text, at + 1)
+    if end <= at + 1 { return .None }
+    let omit_author = at > 0 && text.byte(at - 1) == 45
+    let prefix_end = if omit_author { at - 1 } else { at }
+    let locator = text[end..text.len()].trim()
+    if locator.starts_with(",") { locator = locator[1..locator.len()].trim() }
+    for prefix in ["pp. ", "p. ", "pages ", "page "] {
+        if locator.starts_with(prefix) {
+            locator = locator[prefix.len()..locator.len()].trim().replace("--", "–").replace("-", "–")
+            break
+        }
+    }
+    .Some(CitePart {
+        id: text[at + 1..end].clone(),
+        prefix: text[0..prefix_end].trim(),
+        locator,
+        omit_author,
+    })
+}
+
+fn cite_family(name: BibName) -> str {
+    if name.literal.is_empty() { name.family.clone() } else { name.literal.clone() }
+}
+
+fn cite_name(name: BibName, inverted: bool) -> str {
+    if !name.literal.is_empty() { return name.literal.clone() }
+    let family = name.family
+    let given = name.given
+    let suffix = if name.suffix.is_empty() { "" } else { ", ${name.suffix}" }
+    if given.is_empty() { "$family$suffix" }
+    else if inverted { "$family, $given$suffix" }
+    else { "$given $family$suffix" }
+}
+
+fn citation_author(entry: BibEntry) -> str {
+    let names = bib_names(entry.author)
+    if names.is_empty() { return entry.title.clone() }
+    let first = cite_family(names[0])
+    if names.len() == 1 { first }
+    else if names.len() == 2 { "$first and ${cite_family(names[1])}" }
+    else { "$first et al." }
+}
+
+fn citation_year(entry: BibEntry) -> str {
+    if entry.year.is_empty() { "n.d." } else { entry.year.clone() }
+}
+
+fn cite_part_text(part: CitePart, html: bool, narrative: bool, mut state: CitationState) -> str {
+    let .Some(entry) = state.entries.lookup(part.id) else {
+        let _ = state.missing.insert(part.id.clone())
+        let id = if html { html_escape_prose(part.id) } else { part.id.clone() }
+        return if html { "<strong>$id?</strong>" } else { "$id?" }
+    }
+    if state.cited.insert(part.id.clone()) { state.order.push(part.id.clone()) }
+    let name = if part.omit_author { "" } else { citation_author(entry) }
+    let year = citation_year(entry)
+    let prefix = if part.prefix.is_empty() { "" } else { "${part.prefix} " }
+    let locator = if part.locator.is_empty() { "" } else { ", ${part.locator}" }
+    let result = if narrative && !name.is_empty() { "$name ($year$locator)" }
+        else if name.is_empty() { "$prefix$year$locator" }
+        else { "$prefix$name $year$locator" }
+    if html { html_escape_prose(result) } else { result }
+}
+
+fn citation_at(text: str, start: u64, html: bool, mut state: CitationState) -> Option<(str, u64)> {
+    if !state.enabled { return .None }
+    let bracket = text.byte(start) == 91
+    let narrative = !bracket
+    let end = start
+    let parts: Vec<CitePart> = []
+    if bracket {
+        let close = reference_label_end(text, start + 1)
+        if close >= text.len() || (close + 1 < text.len() && (text.byte(close + 1) == 40 || text.byte(close + 1) == 91)) { return .None }
+        let source = text[start + 1..close].clone()
+        if !source.contains("@") { return .None }
+        for raw in source.split(";") {
+            let .Some(part) = citation_part(raw) else { return .None }
+            parts.push(part)
+        }
+        end = close + 1
+    } else {
+        if start > 0 && (citation_key_byte(text.byte(start - 1)) || text.byte(start - 1) == 64) { return .None }
+        end = cite_key_end(text, start + 1)
+        if end == start + 1 { return .None }
+        let .Some(part) = citation_part(text[start..end].clone()) else { return .None }
+        parts.push(part)
+    }
+    if state.style is .Some(style) {
+        return .Some((styled_citation(parts, style, html, mut state), end))
+    }
+    let body = ""
+    let keys: Vec<str> = []
+    for part in parts {
+        if !body.is_empty() { body.push("; ") }
+        keys.push(part.id.clone())
+        body.push(cite_part_text(part, html, narrative, mut state))
+    }
+    let needs_parens = bracket || !state.entries.contains(keys[0])
+    let rendered = if needs_parens { "($body)" } else { body }
+    let output = if html {
+        "<span class=\"citation\" data-cites=\"${html_escape(std.text.join(keys, " "))}\">$rendered</span>"
+    } else { move rendered }
+    .Some((output, end))
+}
+
+fn bibliography_authors(entry: BibEntry) -> str {
+    let names = bib_names(entry.author)
+    let out = ""
+    for i in 0..names.len() {
+        if i > 0 {
+            out.push(if i + 1 == names.len() { ", and " } else { ", " })
+        }
+        out.push(cite_name(names[i], i == 0))
+    }
+    out
+}
+
+fn bibliography_entry(entry: BibEntry, html: bool) -> str {
+    let authors = bibliography_authors(entry)
+    let out = ""
+    if !authors.is_empty() {
+        let name = if html { html_escape_prose(authors) } else { move authors }
+        out.push("$name. ")
+    }
+    let year = citation_year(entry)
+    out.push("$year. ")
+    let title = if html { html_escape_prose(entry.title) } else { entry.title.clone() }
+    if entry.kind == "article" || entry.kind == "article-journal" {
+        if html { out.push("<span>“$title.”</span>") } else { out.push("“$title.”") }
+        let journal = entry.fields.get("journal") ?? (entry.fields.get("container-title") ?? "")
+        if !journal.is_empty() {
+            if html { out.push(" <em>${html_escape_prose(journal)}</em>") }
+            else { out.push(" $journal") }
+        }
+        let volume = entry.fields.get("volume") ?? ""
+        let issue = entry.fields.get("number") ?? (entry.fields.get("issue") ?? "")
+        let pages = entry.fields.get("pages") ?? (entry.fields.get("page") ?? "")
+        if !volume.is_empty() { out.push(" $volume") }
+        if !issue.is_empty() { out.push(" ($issue)") }
+        if !pages.is_empty() { out.push(": ${pages.replace("--", "–").replace("-", "–")}") }
+        out.push(".")
+    } else {
+        if html { out.push("<em>$title</em>.") } else { out.push("$title.") }
+        if !entry.publisher.is_empty() {
+            let publisher = if html { html_escape_prose(entry.publisher) } else { entry.publisher.clone() }
+            out.push(" $publisher.")
+        }
+    }
+    let doi = entry.fields.get("doi") ?? ""
+    let url = if !doi.is_empty() { "https://doi.org/$doi" } else { entry.fields.get("url") ?? "" }
+    if !url.is_empty() {
+        if html { out.push(" <a href=\"${html_escape(url)}\">${html_escape_prose(url)}</a>.") }
+        else { out.push(" $url.") }
+    }
+    out
+}
+
+fn bibliography_sort_key(entry: BibEntry) -> str {
+    "${citation_author(entry).lower()} ${citation_year(entry)} ${entry.title.lower()} ${entry.id}"
+}
+
+fn write_bibliography(state: CitationState, format: Format, mut out: str) {
+    if !state.enabled || state.suppress { return }
+    if state.style is .Some(style) {
+        write_csl_bibliography(state, style, format, mut out)
+        return
+    }
+    let entries: Vec<BibEntry> = []
+    for key in state.entries.keys_view() {
+        if state.all || state.cited.contains(key) {
+            if state.entries.lookup(key) is .Some(entry) { entries.push(entry.clone()) }
+        }
+    }
+    if entries.is_empty() { return }
+    entries.sort_by { a, b => bibliography_sort_key(a).cmp(bibliography_sort_key(b)) }
+    let html = format == .Html
+    if !state.heading.is_empty() {
+        if html { out.push("<h1 class=\"unnumbered\" id=\"bibliography\">${html_escape_prose(state.heading)}</h1>\n") }
+        else { out.push("\n${state.heading}\n") }
+    }
+    if html { out.push("<div id=\"refs\" class=\"references csl-bib-body hanging-indent\" role=\"list\">\n") }
+    for entry in entries {
+        let rendered = bibliography_entry(entry, html)
+        if html {
+            out.push("<div id=\"ref-${html_escape(entry.id)}\" class=\"csl-entry\" role=\"listitem\">\n$rendered\n</div>\n")
+        } else { out.push("\n$rendered\n") }
+    }
+    if html { out.push("</div>\n") }
+}
+
+struct WarningsFound {}
+
+fn load_citations(options: Options, metadata: Map<str, str>) -> CitationState
+    needs { std.sys.Fs } fails { UsageError, std.sys.IoError, std.Malformed } {
+    let state = CitationState {
+        enabled: true,
+        all: (metadata.get("nocite") ?? "").contains("@*"),
+        suppress: (metadata.get("suppress-bibliography") ?? "") == "true",
+        heading: metadata.get("reference-section-title") ?? "",
+    }
+    let style = if options.csl.is_empty() { metadata.get("csl") ?? "" } else { options.csl.clone() }
+    if !style.is_empty() {
+        state.style = .Some(parse_csl(std.sys.Fs.read_text(document_resource(style, options)?)?)?)
+    }
+    let paths = options.bibliography.clone()
+    if metadata.lookup("bibliography") is .Some(path) {
+        for file in path.lines() { if !file.trim().is_empty() { paths.push(file.trim()) } }
+    }
+    for path in paths {
+        let lower = path.lower()
+        let source = std.sys.Fs.read_text(document_resource(path, options)?)?
+        let parsed = if lower.ends_with(".json") || lower.ends_with(".csljson") { read_csl_json(source)? }
+            else if lower.ends_with(".ris") { read_ris(source) }
+            else if lower.ends_with(".bib") || lower.ends_with(".bibtex") || lower.ends_with(".biblatex") { read_bibtex(source) }
+            else { fail UsageError { message: "unsupported bibliography format '$path'" } }
+        add_bib_entries(parsed, mut state.entries)
+    }
+    state
+}
+
+fn add_bib_entries(parsed: Map<str, BibEntry>, mut entries: Map<str, BibEntry>) {
+    for key in parsed.keys_view() {
+        if parsed.lookup(key) is .Some(entry) { entries.insert(key.clone(), entry.clone()) }
+    }
+}
+
+fn csl_number(state: CitationState, key: str) -> u64 {
+    for i in 0..state.order.len() {
+        if state.order[i] == key { return i + 1 }
+    }
+    0
+}
+
+fn styled_citation(parts: Vec<CitePart>, style: CslStyle, html: bool, mut state: CitationState) -> str {
+    let rendered: Vec<str> = []
+    let keys: Vec<str> = []
+    for part in parts {
+        keys.push(part.id.clone())
+        if state.entries.lookup(part.id) is .Some(entry) {
+            if state.cited.insert(part.id.clone()) { state.order.push(part.id.clone()) }
+            let item = CslItem { entry: entry.clone(), number: csl_number(state, part.id), locator: part.locator.clone(),
+                omit_author: part.omit_author, html }
+            let content = csl_children(style.citation, item, style, 0)
+            let prefix = if html { html_escape_prose(part.prefix) } else { part.prefix.clone() }
+            rendered.push(if prefix.is_empty() { content } else { "$prefix $content" })
+        } else {
+            let _ = state.missing.insert(part.id.clone())
+            rendered.push(if html { "<strong>${html_escape_prose(part.id)}?</strong>" } else { "${part.id}?" })
+        }
+    }
+    let delimiter = html_attribute(style.citation, "delimiter")
+    let joined = csl_affixes(std.text.join(rendered, delimiter), style.citation, html)
+    if html { "<span class=\"citation\" data-cites=\"${html_escape(std.text.join(keys, " "))}\">$joined</span>" }
+    else { move joined }
+}
+
+fn csl_sort_value(node: HtmlNode, item: CslItem, style: CslStyle) -> str {
+    let macro = html_attribute(node, "macro")
+    if !macro.is_empty() {
+        if style.macros.get_view(macro) is .Some(body) { return csl_children(body, item, style, 0).lower() }
+    }
+    let variable = html_attribute(node, "variable")
+    if variable == "author" { return citation_author(item.entry).lower() }
+    csl_variable(item, variable).lower()
+}
+
+fn compare_csl_items(a: CslItem, b: CslItem, style: CslStyle) -> Ordering {
+    for key in style.sort {
+        if key.name != "key" { continue }
+        let variable = html_attribute(key, "variable")
+        let order = if variable == "citation-number" { a.number.cmp(b.number) }
+            else { csl_sort_value(key, a, style).cmp(csl_sort_value(key, b, style)) }
+        if order != .Equal {
+            return if html_attribute(key, "sort") == "descending" {
+                if order == .Less { Ordering.Greater } else { Ordering.Less }
+            } else { order }
+        }
+    }
+    a.number.cmp(b.number)
+}
+
+fn write_csl_bibliography(state: CitationState, style: CslStyle, format: Format, mut out: str) {
+    if style.bibliography.name.is_empty() { return }
+    let ids = state.order.clone()
+    if state.all {
+        for key in state.entries.keys_view() {
+            if !state.cited.contains(key) { ids.push(key.clone()) }
+        }
+    }
+    if ids.is_empty() { return }
+    let html = format == .Html
+    let items: Vec<CslItem> = []
+    let link_title = !csl_uses_link(style.bibliography, style, 0)
+    for i in 0..ids.len() {
+        if state.entries.lookup(ids[i]) is .Some(entry) {
+            items.push(CslItem { entry: entry.clone(), number: i + 1, html, bibliography: true, link_title })
+        }
+    }
+    items.sort_by { a, b => compare_csl_items(a, b, style) }
+    if !state.heading.is_empty() {
+        if html { out.push("<h1 class=\"unnumbered\" id=\"bibliography\">${html_escape_prose(state.heading)}</h1>\n") }
+        else { out.push("\n${state.heading}\n") }
+    }
+    if html {
+        let hanging = if style.hanging { " hanging-indent" } else { "" }
+        out.push("<div id=\"refs\" class=\"references csl-bib-body$hanging\" role=\"list\">\n")
+    }
+    for item in items {
+        let text = csl_node(style.bibliography, item, style, 0)
+        if html {
+            let id = html_escape(item.entry.id)
+            out.push("<div id=\"ref-$id\" class=\"csl-entry\" role=\"listitem\">\n$text\n</div>\n")
+        } else { out.push("\n$text\n") }
+    }
+    if html { out.push("</div>\n") }
+}
+
+fn report_cite_warnings(state: CitationState, options: Options)
+    needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let log = std.bytes.Bytes.new()
+    log.push_str("[")
+    let first = true
+    for id in state.missing.items_view() {
+        let message = "citation $id not found"
+        let pretty = "Citeproc: $message"
+        if !options.quiet { std.sys.Stdio.eprintln("[WARNING] $pretty") }
+        if options.log_file.is_empty() { continue }
+        if !first { log.push_str(",") }
+        first = false
+        log.push_str("{\"type\":\"CiteprocWarning\",\"verbosity\":\"WARNING\",\"message\":")
+        std.json.push_str(mut log, message)
+        log.push_str(",\"pretty\":")
+        std.json.push_str(mut log, pretty)
+        log.push_str("}")
+    }
+    if !options.log_file.is_empty() {
+        log.push_str("]")
+        let json = log.to_str() ?? "[]"
+        let pretty = std.json.format_pretty_with(json, std.json.PrettyOptions { indent: 4 }) ?? json.clone()
+        std.sys.write_text(options.log_file, pretty)?
+    }
+}

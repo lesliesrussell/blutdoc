@@ -1,0 +1,412 @@
+namespace blutdoc
+
+struct RstImage {
+    label: str,
+    url: str,
+}
+
+struct RstState {
+    ids: Set<str> = Set.new(),
+    images: Vec<RstImage> = [],
+    notes: NoteState = NoteState {},
+    in_notes: bool = false,
+}
+
+fn rst_escape(text: str) -> str {
+    text.replace("\\", "\\\\").replace("*", "\\*").replace("`", "\\`").replace("|", "\\|")
+}
+
+fn rst_word_byte(byte: u8) -> bool {
+    (byte >= 48 && byte <= 57) || (byte >= 65 && byte <= 90) ||
+        (byte >= 97 && byte <= 122) || byte >= 128 || byte == 95
+}
+
+fn rst_url(url: str) -> str {
+    url.replace("\r", "%0D").replace("\n", "%0A").replace("\t", "%09")
+}
+
+fn rst_image(target: LinkTarget, mut state: RstState) -> str {
+    let label = inline_text(target.label, false, 0)
+    let repeated = label.is_empty() || label.contains("|") || label.contains("\n") || label.contains("\r")
+    for image in state.images {
+        if image.label == label {
+            repeated = true
+            break
+        }
+    }
+    if repeated {
+        let number: u64 = 1
+        loop {
+            label = "image$number"
+            let available = true
+            for image in state.images {
+                if image.label == label {
+                    available = false
+                    break
+                }
+            }
+            if available { break }
+            number = number + 1
+        }
+    }
+    let reference = "|$label|"
+    state.images.push(RstImage { label, url: rst_url(target.url) })
+    reference
+}
+
+fn rst_inline(text: str, markdown: bool, depth: u64, mut state: RstState) -> str {
+    if !markdown || depth >= 32 { return rst_escape(text) }
+    let out = ""
+    let cursor: u64 = 0
+    let literal: u64 = 0
+    while cursor < text.len() {
+        let byte = text.byte(cursor)
+        let next = if cursor + 1 < text.len() { text.byte(cursor + 1) } else { 0 }
+        let rendered = ""
+        let end = cursor
+        let delimiter = false
+        if byte == 10 {
+            end = cursor + 1
+            rendered = " "
+        } else if byte == 32 || byte == 92 {
+            let count = if byte == 32 { fence_length(text[cursor..text.len()], 32) } else { 1 }
+            if cursor + count < text.len() && text.byte(cursor + count) == 10 {
+                end = cursor + count + 1
+                rendered = if byte == 92 || count > 1 { "\n" } else { " " }
+            } else if byte == 92 && ((next >= 33 && next <= 47) || (next >= 58 && next <= 64) ||
+                (next >= 91 && next <= 96) || (next >= 123 && next <= 126)) {
+                end = cursor + 2
+                rendered = rst_escape(text[cursor + 1..end].clone())
+            }
+            if end == cursor {
+                cursor = cursor + count
+                continue
+            }
+        } else if byte == 38 {
+            if entity_at(text, cursor) is .Some((value, after)) {
+                rendered = rst_escape(value)
+                end = after
+            }
+        } else if byte == 91 && next == 94 && !state.in_notes {
+            if note_reference(text, cursor, .Plain, mut state.notes) is .Some((label, after)) {
+                rendered = " ${label}_"
+                end = after
+            }
+        } else if byte == 91 || (byte == 33 && next == 91) {
+            let image = byte == 33
+            let opening = if image { cursor + 1 } else { cursor }
+            if link_target(text, opening) is .Some(target) {
+                end = target.end
+                delimiter = true
+                if image {
+                    rendered = rst_image(target, mut state)
+                } else {
+                    let label = rst_escape(inline_text(target.label, false, 0))
+                    rendered = "`$label <${rst_url(target.url)}>`__"
+                }
+            }
+        } else if byte == 60 {
+            let close = text.find_from(">", cursor + 1) ?? text.len()
+            if close < text.len() {
+                let address = text[cursor + 1..close]
+                if (address.starts_with("https://") || address.starts_with("http://")) && !address.contains(" ") {
+                    rendered = address.clone()
+                    end = close + 1
+                }
+            }
+        } else if byte == 42 || byte == 95 || byte == 96 || byte == 94 || byte == 126 {
+            let count = fence_length(text[cursor..text.len()], byte)
+            let start = cursor + count
+            if byte == 96 || count <= 3 {
+                let marker = text[cursor..start]
+                let close = if byte == 96 { code_span_end(text, start, count) } else { text.find_from(marker, start) ?? text.len() }
+                if close > start && close < text.len() {
+                    let value = text[start..close].clone()
+                    if byte == 96 {
+                        rendered = "``${value.trim().replace("\n", " ")}``"
+                        end = close + count
+                        delimiter = true
+                    } else if value.byte(0) != 32 && value.byte(value.len() - 1) != 32 &&
+                        ((byte != 94 && byte != 126) || count == 2 || !value.contains(" ")) {
+                        let body = rst_inline(value, true, depth + 1, mut state)
+                        rendered = if byte == 94 { ":sup:`$body`" } else if byte == 126 {
+                            if count == 2 { "[STRIKEOUT:$body]" } else { ":sub:`$body`" }
+                        } else if count >= 2 { "**$body**" } else { "*$body*" }
+                        end = close + count
+                        delimiter = !(byte == 126 && count == 2)
+                    }
+                }
+            }
+            if end == cursor {
+                cursor = start
+                continue
+            }
+        }
+        if end > cursor {
+            out.push(rst_escape(text[literal..cursor].clone()))
+            if delimiter && cursor > 0 && rst_word_byte(text.byte(cursor - 1)) { out.push("\\ ") }
+            out.push(rendered)
+            if delimiter && end < text.len() && rst_word_byte(text.byte(end)) { out.push("\\ ") }
+            cursor = end
+            literal = end
+        } else {
+            cursor = cursor + 1
+            while cursor < text.len() && !text.is_char_boundary(cursor) { cursor = cursor + 1 }
+        }
+    }
+    out.push(rst_escape(text[literal..text.len()].clone()))
+    out
+}
+
+fn rst_indent(text: str, count: u64, mut out: str) {
+    for line in text.lines() {
+        if !line.is_empty() {
+            for _ in 0..count { out.push(" ") }
+        }
+        out.push("$line\n")
+    }
+}
+
+fn rst_width(text: str) -> u64 {
+    let width: u64 = 0
+    for rune in text.chars() {
+        if (rune >= 0x0300 && rune <= 0x036F) || rune == 0x200D || rune == 0xFE0F { continue }
+        let wide = (rune >= 0x1100 && rune <= 0x115F) || (rune >= 0x2E80 && rune <= 0xA4CF) ||
+            (rune >= 0xAC00 && rune <= 0xD7A3) || (rune >= 0xF900 && rune <= 0xFAFF) ||
+            (rune >= 0xFF01 && rune <= 0xFF60) || (rune >= 0x1F300 && rune <= 0x1FAFF)
+        width = width + if wide { 2 } else { 1 }
+    }
+    width
+}
+
+fn rst_table(block: Block, markdown: bool, mut state: RstState, mut out: str) {
+    let widths = Vec.filled(block.align.len(), 1u64)
+    let rows: Vec<Vec<str>> = []
+    for row in block.rows {
+        let cells: Vec<str> = []
+        for i in 0..widths.len() {
+            let text = if i < row.len() { rst_inline(row[i], markdown, 0, mut state).replace("\n", " ") } else { "" }
+            widths[i] = std.num.max(widths[i], rst_width(text))
+            cells.push(move text)
+        }
+        rows.push(move cells)
+    }
+    if widths.len() == 1 {
+        let separator = "+"
+        for _ in 0..widths[0] + 2 { separator.push("-") }
+        separator.push("+\n")
+        out.push(separator)
+        for i in 0..rows.len() {
+            if i == 0 && !block.table_header { continue }
+            let cell = rows[i][0]
+            out.push("| $cell")
+            for _ in rst_width(cell)..widths[0] { out.push(" ") }
+            out.push(" |\n")
+            out.push(if i == 0 && block.table_header { separator.replace("-", "=") } else { separator.clone() })
+        }
+        return
+    }
+    let first_empty = false
+    for i in 0..rows.len() {
+        if i == 0 && !block.table_header { continue }
+        if rows[i][0].is_empty() {
+            if !first_empty {
+                rows[i][0] = "\\"
+                widths[0] = std.num.max(widths[0], 2)
+            }
+            first_empty = true
+        } else { first_empty = false }
+    }
+    let separator = ""
+    for i in 0..widths.len() {
+        if i > 0 { separator.push(" ") }
+        for _ in 0..widths[i] { separator.push("=") }
+    }
+    out.push("$separator\n")
+    for i in 0..rows.len() {
+        if i == 0 && !block.table_header { continue }
+        let row = ""
+        for j in 0..widths.len() {
+            if j > 0 { row.push(" ") }
+            let cell = rows[i][j]
+            row.push(cell)
+            if j + 1 < widths.len() {
+                for _ in rst_width(cell)..widths[j] { row.push(" ") }
+            }
+        }
+        out.push("$row\n")
+        if i == 0 && block.table_header { out.push("$separator\n") }
+    }
+    out.push("$separator\n")
+}
+
+fn rst_figure(target: LinkTarget, caption: str, mut out: str) {
+    let alt = inline_text(target.label, false, 0).replace("\r", " ").replace("\n", " ")
+    out.push(".. figure:: ${rst_url(target.url)}\n")
+    if !alt.is_empty() { out.push("   :alt: $alt\n") }
+    if !caption.is_empty() {
+        out.push("\n")
+        rst_indent(caption, 3, mut out)
+    }
+}
+
+fn rst_blocks(blocks: Vec<Block>, markdown: bool, mut state: RstState, mut out: str) {
+    let previous: Option<BlockKind> = .None
+    for block in blocks {
+        if previous.is_some() { out.push("\n") }
+        let text = std.text.join(block.lines, if markdown { "\n" } else { " " })
+        match block.kind {
+            .RawHtml => { rst_blocks(block.children, markdown, mut state, mut out) },
+            .Paragraph => {
+                let rendered = false
+                if markdown && !block.html_origin && text.starts_with("![") {
+                    if link_target(text, 1) is .Some(target) {
+                        if target.end == text.len() && !target.label.is_empty() {
+                            let caption = rst_inline(target.label, true, 0, mut state)
+                            rst_figure(target, caption, mut out)
+                            rendered = true
+                        }
+                    }
+                }
+                if !rendered {
+                    let content = rst_inline(text, markdown, 0, mut state)
+                    if content.contains("\n") {
+                        for line in content.lines() { out.push("| $line\n") }
+                    } else {
+                        if content.starts_with(".. ") { out.push("\\") }
+                        out.push("$content\n")
+                    }
+                }
+            },
+            .Heading => {
+                let title = rst_inline(text, markdown, 0, mut state)
+                let implied = heading_id(inline_text(text, false, 0))
+                let base = if block.identifier.is_empty() { implied.clone() } else { block.identifier.clone() }
+                let identifier = base.clone()
+                let suffix: u64 = 1
+                while state.ids.contains(identifier) {
+                    identifier = "$base-$suffix"
+                    suffix = suffix + 1
+                }
+                if identifier != implied { out.push(".. _${rst_url(identifier)}:\n\n") }
+                let _ = state.ids.insert(move identifier)
+                let marker = match block.level {
+                    1 => "=",
+                    2 => "-",
+                    3 => "~",
+                    4 => "^",
+                    5 => "'",
+                    _ => " ",
+                }
+                out.push("$title\n")
+                for _ in 0..rst_width(title) { out.push(marker) }
+                out.push("\n")
+            },
+            .Code => {
+                let language = block.info.split(" ")[0].clone()
+                if language.is_empty() { out.push("::\n\n") }
+                else { out.push(".. code:: $language\n\n") }
+                for line in block.lines { out.push(if line.is_empty() { "\n" } else { "   $line\n" }) }
+            },
+            .Rule => out.push("--------------\n"),
+            .Quote => {
+                if previous is .Some(.Quote | .Code | .BulletList | .OrderedList) { out.push("..\n\n") }
+                let content = ""
+                rst_blocks(block.children, markdown, mut state, mut content)
+                rst_indent(content, 3, mut out)
+            },
+            .BulletList | .OrderedList => {
+                let ordered = block.kind == .OrderedList
+                let number = block.level
+                let separator = if block.info == "OneParen" { ")" } else { "." }
+                let last = if block.items.is_empty() { number } else { number + block.items.len() - 1 }
+                let last_text = "$last"
+                for item in block.items {
+                    if number != block.level && block.loose { out.push("\n") }
+                    let marker = if ordered { "$number$separator " } else { "- " }
+                    if ordered {
+                        for _ in marker.len()..last_text.len() + 2 { marker.push(" ") }
+                    }
+                    let content = ""
+                    rst_blocks(item, markdown, mut state, mut content)
+                    if content.is_empty() { out.push("${marker.trim_end()}\n") }
+                    else {
+                        let newline = content.find("\n") ?? content.len()
+                        out.push("$marker${content[0..newline]}\n")
+                        if newline < content.len() { rst_indent(content[newline + 1..content.len()], marker.len(), mut out) }
+                    }
+                    number = number + 1
+                }
+            },
+            .Table => rst_table(block, markdown, mut state, mut out),
+            .Figure => {
+                if link_target(text, 1) is .Some(target) {
+                    if !block.identifier.is_empty() { out.push(".. _${rst_url(block.identifier)}:\n\n") }
+                    let caption = ""
+                    rst_blocks(block.children, markdown, mut state, mut caption)
+                    rst_figure(target, caption.trim_end(), mut out)
+                }
+            },
+        }
+        previous = .Some(block.kind)
+    }
+}
+
+fn rst_title(title: str, marker: str, mut out: str) {
+    let underline = ""
+    for _ in 0..rst_width(title) { underline.push(marker) }
+    out.push("$underline\n$title\n$underline\n")
+}
+
+fn rst_preamble(metadata: Map<str, str>, markdown: bool, mut state: RstState, mut out: str) {
+    let title = metadata.get("title") ?? ""
+    if title.is_empty() { return }
+    rst_title(rst_inline(title, markdown, 0, mut state), "=", mut out)
+    let subtitle = metadata.get("subtitle") ?? ""
+    if !subtitle.is_empty() { rst_title(rst_inline(subtitle, markdown, 0, mut state), "-", mut out) }
+    out.push("\n")
+    let author = metadata.get("author") ?? ""
+    let date = metadata.get("date") ?? ""
+    let abstract = metadata.get("abstract") ?? ""
+    if !author.is_empty() { out.push(":Author: ${rst_inline(author, markdown, 0, mut state)}\n") }
+    if !date.is_empty() { out.push(":Date: ${rst_inline(date, markdown, 0, mut state)}\n") }
+    if !abstract.is_empty() {
+        out.push(":Abstract:\n")
+        let content = rst_inline(abstract, markdown, 0, mut state)
+        rst_indent("$content\n", 3, mut out)
+    }
+    out.push("\n")
+}
+
+fn rst_notes(mut state: RstState, mut out: str) {
+    state.in_notes = true
+    for i in 0..state.notes.order.len() {
+        let n = i + 1
+        let source = state.notes.definitions.get(state.notes.order[i]) ?? ""
+        let content = ""
+        rst_blocks(read_document(source, true), true, mut state, mut content)
+        out.push("\n.. [$n]\n")
+        rst_indent(content, 3, mut out)
+    }
+}
+
+fn write_rst_document(blocks: Vec<Block>, markdown: bool, standalone: bool, metadata: Map<str, str>, notes: NoteState) -> str {
+    let out = ""
+    let state = RstState { notes: notes.clone() }
+    if standalone { rst_preamble(metadata, markdown, mut state, mut out) }
+    rst_blocks(blocks, markdown, mut state, mut out)
+    rst_notes(mut state, mut out)
+    if !state.images.is_empty() {
+        out.push("\n")
+        for image in state.images { out.push(".. |${image.label}| image:: ${image.url}\n") }
+    }
+    out
+}
+
+fn write_rst_with_metadata(blocks: Vec<Block>, markdown: bool, standalone: bool, metadata: Map<str, str>) -> str {
+    write_rst_document(blocks, markdown, standalone, metadata, NoteState {})
+}
+
+fn write_rst(blocks: Vec<Block>, markdown: bool, standalone: bool) -> str {
+    write_rst_with_metadata(blocks, markdown, standalone, Map.new())
+}

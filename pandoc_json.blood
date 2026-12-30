@@ -1,0 +1,376 @@
+namespace blutdoc
+
+fn json_separator(mut out: std.bytes.Bytes, mut first: bool) {
+    if !first { out.push_str(",") }
+    first = false
+}
+
+fn json_tag(mut out: std.bytes.Bytes, tag: str) {
+    out.push_str("{\"t\":")
+    std.json.push_str(mut out, tag)
+}
+
+fn json_tag_only(mut out: std.bytes.Bytes, tag: str) {
+    json_tag(mut out, tag)
+    out.push_str("}")
+}
+
+fn json_tag_content(mut out: std.bytes.Bytes, tag: str) {
+    json_tag(mut out, tag)
+    out.push_str(",\"c\":")
+}
+
+fn json_flush_text(mut out: std.bytes.Bytes, mut pending: str, mut first: bool) {
+    if pending.is_empty() { return }
+    json_separator(mut out, mut first)
+    json_tag_content(mut out, "Str")
+    std.json.push_str(mut out, pending)
+    out.push_str("}")
+    pending = ""
+}
+
+fn json_link(mut out: std.bytes.Bytes, tag: str, target: LinkTarget, depth: u64) {
+    json_tag_content(mut out, tag)
+    out.push_str("[[\"\",[],[]],")
+    json_inlines(mut out, target.label, true, depth + 1)
+    out.push_str(",[")
+    std.json.push_str(mut out, html_entities(target.url))
+    out.push_str(",")
+    std.json.push_str(mut out, html_entities(target.title))
+    out.push_str("]]}")
+}
+
+fn json_word_byte(byte: u8) -> bool {
+    (byte >= 48 && byte <= 57) || (byte >= 65 && byte <= 90) ||
+        (byte >= 97 && byte <= 122) || byte >= 128
+}
+
+fn json_inline_delimiter(mut out: std.bytes.Bytes, text: str, cursor: u64, depth: u64, mut pending: str, mut first: bool) -> u64 {
+    let byte = text.byte(cursor)
+    let count = fence_length(text[cursor..text.len()], byte)
+    let start = cursor + count
+    if byte != 96 && (count > 3 || (byte == 126 && count != 2)) { return cursor }
+    if byte == 95 && cursor > 0 && json_word_byte(text.byte(cursor - 1)) { return cursor }
+    if start >= text.len() || (byte != 96 && (text.byte(start) == 32 || text.byte(start) == 10)) { return cursor }
+    let marker = text[cursor..start]
+    let close = if byte == 96 { code_span_end(text, start, count) } else {
+        let search = start
+        let end = text.len()
+        while search < text.len() {
+            let candidate = text.find_from(marker, search) ?? text.len()
+            if candidate == text.len() { break }
+            let length = fence_length(text[candidate..text.len()], byte)
+            if length == count && (candidate == 0 || text.byte(candidate - 1) != byte) &&
+                (candidate == 0 || text.byte(candidate - 1) != 92) {
+                end = candidate
+                break
+            }
+            search = candidate + length
+        }
+        end
+    }
+    if close == text.len() || close <= start ||
+        (byte != 96 && (text.byte(close - 1) == 32 || text.byte(close - 1) == 10)) { return cursor }
+    if byte == 95 && close + count < text.len() && json_word_byte(text.byte(close + count)) { return cursor }
+    json_flush_text(mut out, mut pending, mut first)
+    json_separator(mut out, mut first)
+    if byte == 96 {
+        let code = text[start..close].trim().replace("\n", " ")
+        json_tag_content(mut out, "Code")
+        out.push_str("[[\"\",[],[]],")
+        std.json.push_str(mut out, code)
+        out.push_str("]}")
+    } else {
+        let tag = if byte == 126 { "Strikeout" } else if count >= 2 { "Strong" } else { "Emph" }
+        json_tag_content(mut out, tag)
+        if count == 3 {
+            out.push_str("[")
+            json_tag_content(mut out, "Emph")
+        }
+        json_inlines(mut out, text[start..close], true, depth + 1)
+        if count == 3 { out.push_str("}]") }
+        out.push_str("}")
+    }
+    close + count
+}
+
+fn json_inlines(mut out: std.bytes.Bytes, text: str, markdown: bool, depth: u64) {
+    out.push_str("[")
+    let first = true
+    let pending = ""
+    let cursor: u64 = 0
+    while cursor < text.len() {
+        let byte = text.byte(cursor)
+        if byte == 32 || byte == 9 || byte == 10 {
+            let start = cursor
+            while cursor < text.len() && (text.byte(cursor) == 32 || text.byte(cursor) == 9) {
+                cursor = cursor + 1
+            }
+            let spaces = cursor - start
+            let newline = cursor < text.len() && text.byte(cursor) == 10
+            if newline { cursor = cursor + 1 }
+            json_flush_text(mut out, mut pending, mut first)
+            if !first && cursor < text.len() {
+                json_separator(mut out, mut first)
+                let tag = if !newline || !markdown { "Space" }
+                    else if spaces >= 2 { "LineBreak" }
+                    else { "SoftBreak" }
+                json_tag_only(mut out, tag)
+            }
+            continue
+        }
+        if markdown && depth < 32 {
+            if byte == 92 && cursor + 1 < text.len() {
+                let next = text.byte(cursor + 1)
+                if next == 10 {
+                    json_flush_text(mut out, mut pending, mut first)
+                    json_separator(mut out, mut first)
+                    json_tag_only(mut out, "LineBreak")
+                    cursor = cursor + 2
+                    continue
+                }
+                if (next >= 33 && next <= 47) || (next >= 58 && next <= 64) ||
+                    (next >= 91 && next <= 96) || (next >= 123 && next <= 126) {
+                    pending.push(text[cursor + 1..cursor + 2])
+                    cursor = cursor + 2
+                    continue
+                }
+            }
+            if byte == 38 {
+                if entity_at(text, cursor) is .Some((decoded, end)) {
+                    pending.push(decoded)
+                    cursor = end
+                    continue
+                }
+            }
+            let image = byte == 33 && cursor + 1 < text.len() && text.byte(cursor + 1) == 91
+            if byte == 91 || image {
+                if link_target(text, if image { cursor + 1 } else { cursor }) is .Some(target) {
+                    json_flush_text(mut out, mut pending, mut first)
+                    json_separator(mut out, mut first)
+                    json_link(mut out, if image { "Image" } else { "Link" }, target, depth)
+                    cursor = target.end
+                    continue
+                }
+            }
+            if byte == 42 || byte == 95 || byte == 96 || byte == 126 {
+                let end = json_inline_delimiter(mut out, text, cursor, depth, mut pending, mut first)
+                if end > cursor {
+                    cursor = end
+                    continue
+                }
+                let next = cursor + fence_length(text[cursor..text.len()], byte)
+                pending.push(text[cursor..next])
+                cursor = next
+                continue
+            }
+        }
+        let next = cursor + 1
+        while next < text.len() && !text.is_char_boundary(next) { next = next + 1 }
+        pending.push(text[cursor..next])
+        cursor = next
+    }
+    json_flush_text(mut out, mut pending, mut first)
+    out.push_str("]")
+}
+
+fn json_inline_block(mut out: std.bytes.Bytes, tag: str, text: str, markdown: bool) {
+    json_tag_content(mut out, tag)
+    json_inlines(mut out, text, markdown, 0)
+    out.push_str("}")
+}
+
+fn json_block_attrs(mut out: std.bytes.Bytes, block: Block) {
+    out.push_str("[")
+    std.json.push_str(mut out, block.identifier)
+    out.push_str(",[")
+    let first = true
+    for class in block.classes {
+        json_separator(mut out, mut first)
+        std.json.push_str(mut out, class)
+    }
+    if block.kind == .Code && block.classes.is_empty() && !block.info.is_empty() {
+        std.json.push_str(mut out, block.info.split(" ")[0])
+    }
+    out.push_str("],[")
+    first = true
+    for attr in block.attributes {
+        json_separator(mut out, mut first)
+        out.push_str("[")
+        std.json.push_str(mut out, attr.key)
+        out.push_str(",")
+        std.json.push_str(mut out, attr.value)
+        out.push_str("]")
+    }
+    out.push_str("]]")
+}
+
+fn json_table_row(mut out: std.bytes.Bytes, row: Vec<str>, columns: u64, markdown: bool) {
+    out.push_str("[[\"\",[],[]],[")
+    for i in 0..columns {
+        if i > 0 { out.push_str(",") }
+        out.push_str("[[\"\",[],[]],{\"t\":\"AlignDefault\"},1,1,[")
+        if i < row.len() && !row[i].is_empty() {
+            json_inline_block(mut out, "Plain", row[i], markdown)
+        }
+        out.push_str("]]")
+    }
+    out.push_str("]]")
+}
+
+fn json_table(mut out: std.bytes.Bytes, block: Block, markdown: bool) {
+    out.push_str("[")
+    json_block_attrs(mut out, block)
+    out.push_str(",[null,[")
+    if !block.caption.is_empty() { json_inline_block(mut out, "Plain", block.caption, markdown) }
+    out.push_str("]],[")
+    for i in 0..block.align.len() {
+        if i > 0 { out.push_str(",") }
+        out.push_str("[")
+        json_tag_only(mut out, match block.align[i] {
+            .Left => "AlignLeft",
+            .Right => "AlignRight",
+            .Center => "AlignCenter",
+            .Default => "AlignDefault",
+        })
+        out.push_str(",{\"t\":\"ColWidthDefault\"}]")
+    }
+    out.push_str("],[[\"\",[],[]],[")
+    if block.table_header && !block.rows.is_empty() {
+        json_table_row(mut out, block.rows[0], block.align.len(), markdown)
+    }
+    out.push_str("]],[[[\"\",[],[]],0,[],[")
+    let first_body: u64 = 1
+    for i in first_body..block.rows.len() {
+        if i > first_body { out.push_str(",") }
+        json_table_row(mut out, block.rows[i], block.align.len(), markdown)
+    }
+    out.push_str("]]],[[\"\",[],[]],[]]]")
+}
+
+fn json_paragraph(mut out: std.bytes.Bytes, text: str, markdown: bool, tight: bool, html_origin: bool) {
+    if markdown && !html_origin && text.starts_with("![") {
+        if link_target(text, 1) is .Some(target) {
+            if target.end == text.len() && !target.label.is_empty() {
+                json_tag_content(mut out, "Figure")
+                out.push_str("[[\"\",[],[]],[null,[")
+                json_inline_block(mut out, "Plain", target.label, true)
+                out.push_str("]],[")
+                json_inline_block(mut out, "Plain", text, true)
+                out.push_str("]]}")
+                return
+            }
+        }
+    }
+    json_inline_block(mut out, if tight { "Plain" } else { "Para" }, text, markdown)
+}
+
+fn json_blocks(mut out: std.bytes.Bytes, blocks: Vec<Block>, markdown: bool, tight: bool) {
+    out.push_str("[")
+    let first = true
+    for block in blocks {
+        json_separator(mut out, mut first)
+        match block.kind {
+            .RawHtml => {
+                if block.info.is_empty() {
+                    json_tag_content(mut out, "RawBlock")
+                    out.push_str("[\"html\",")
+                    std.json.push_str(mut out, std.text.join(block.lines, "\n"))
+                    out.push_str("]}")
+                } else {
+                    json_tag_content(mut out, "Div")
+                    out.push_str("[")
+                    json_block_attrs(mut out, block)
+                    out.push_str(",")
+                    json_blocks(mut out, block.children, markdown, false)
+                    out.push_str("]}")
+                }
+            },
+
+            .Paragraph => json_paragraph(mut out, std.text.join(block.lines, "\n"), markdown, tight || block.paragraph_plain, block.html_origin),
+            .Heading => {
+                json_tag_content(mut out, "Header")
+                out.push_str("[${block.level},")
+                json_block_attrs(mut out, block)
+                out.push_str(",")
+                json_inlines(mut out, std.text.join(block.lines, "\n"), markdown, 0)
+                out.push_str("]}")
+            },
+            .Code => {
+                json_tag_content(mut out, "CodeBlock")
+                out.push_str("[")
+                json_block_attrs(mut out, block)
+                out.push_str(",")
+                std.json.push_str(mut out, std.text.join(block.lines, "\n"))
+                out.push_str("]}")
+            },
+            .Rule => json_tag_only(mut out, "HorizontalRule"),
+            .Quote => {
+                json_tag_content(mut out, "BlockQuote")
+                json_blocks(mut out, block.children, markdown, false)
+                out.push_str("}")
+            },
+            .BulletList | .OrderedList => {
+                let ordered = block.kind == .OrderedList
+                json_tag_content(mut out, if ordered { "OrderedList" } else { "BulletList" })
+                if ordered {
+                    let delim = if block.info == "OneParen" || block.info == "DefaultDelim" { block.info.clone() } else { "Period" }
+                    out.push_str("[[${block.level},{\"t\":\"Decimal\"},{\"t\":\"$delim\"}],")
+                }
+                out.push_str("[")
+                let first_item = true
+                for item in block.items {
+                    json_separator(mut out, mut first_item)
+                    json_blocks(mut out, item, markdown, !block.loose)
+                }
+                out.push_str(if ordered { "]]}" } else { "]}" })
+            },
+            .Figure => {
+                json_tag_content(mut out, "Figure")
+                out.push_str("[")
+                json_block_attrs(mut out, block)
+                out.push_str(",[null,")
+                json_blocks(mut out, block.children, markdown, !block.loose)
+                out.push_str("],[")
+                json_inline_block(mut out, "Plain", std.text.join(block.lines, " "), markdown)
+                out.push_str("]]}")
+            },
+            .Table => {
+                json_tag_content(mut out, "Table")
+                json_table(mut out, block, markdown)
+                out.push_str("}")
+            },
+        }
+    }
+    out.push_str("]")
+}
+
+fn write_pandoc_json(blocks: Vec<Block>, markdown: bool, metadata: Map<str, str>, command_metadata: Map<str, str>) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"pandoc-api-version\":[1,23,1,2],\"meta\":{")
+    let first = true
+    for key in metadata.keys_view() {
+        json_separator(mut out, mut first)
+        std.json.push_str(mut out, key)
+        out.push_str(":")
+        let value = metadata.get(key) ?? ""
+        if value == "true" || value == "false" {
+            json_tag_content(mut out, "MetaBool")
+            out.push_str(value)
+        } else if command_metadata.contains(key) {
+            json_tag_content(mut out, "MetaString")
+            std.json.push_str(mut out, value)
+        } else {
+            json_tag_content(mut out, "MetaInlines")
+            json_inlines(mut out, value, true, 0)
+        }
+        out.push_str("}")
+    }
+    out.push_str("},\"blocks\":")
+    let identified = blocks.clone()
+    let ids: Set<str> = Set.new()
+    assign_heading_ids(mut identified, mut ids)
+    json_blocks(mut out, identified, markdown, false)
+    out.push_str("}\n")
+    out.to_str() ?? ""
+}

@@ -1,0 +1,25 @@
+namespace blutdoc
+
+test "Org reader preserves headings, properties, metadata, emphasis, and links" {
+    let source = "#+TITLE: Field notes\n#+AUTHOR: Ada\n\n* Hello\n:PROPERTIES:\n:CUSTOM_ID: explicit\n:END:\nA /brief/ *important*, +deleted+, ~code~, H_{2}O and x^{2}.\n[[file:page.html][File]] and [[https://example.org]], [[file:logo.png]].\n"
+    let metadata: Map<str, str> = Map.new()
+    let blocks = read_org(source, mut metadata)
+    assert (metadata.get("title") ?? "") == "Field notes"
+    assert (metadata.get("author") ?? "") == "Ada"
+    let expected = "<h1 id=\"explicit\">Hello</h1>\n<p>A <em>brief</em> <strong>important</strong>, <del>deleted</del>, <code>code</code>, H<sub>2</sub>O and x<sup>2</sup>. <a href=\"page.html\">File</a> and <a href=\"https://example.org\">https://example.org</a>, <img src=\"logo.png\" />.</p>\n"
+    assert write_document(blocks, .Html, true) == expected
+}
+
+test "Org reader preserves nested lists, quote blocks, code, and tables" {
+    let source = "- first\n  - nested\n- next\n\n#+begin_quote\nA quote.\n#+end_quote\n\n#+begin_src python\n  x\n    y\n#+end_src\n\n| Name | Value |\n|------+-------|\n| A | *B* |\n"
+    let expected = "<ul>\n<li>first\n<ul>\n<li>nested</li>\n</ul></li>\n<li>next</li>\n</ul>\n<blockquote>\n<p>A quote.</p>\n</blockquote>\n<pre class=\"python\"><code>x\n  y\n</code></pre>\n<table>\n<thead>\n<tr>\n<th>Name</th>\n<th>Value</th>\n</tr>\n</thead>\n<tbody>\n<tr>\n<td>A</td>\n<td><strong>B</strong></td>\n</tr>\n</tbody>\n</table>\n"
+    let metadata: Map<str, str> = Map.new()
+    let blocks = read_org(source, mut metadata)
+    assert write_document(blocks, .Html, true) == expected
+}
+
+test "Org reader preserves headerless table rows without inventing headers" {
+    let metadata: Map<str, str> = Map.new()
+    let blocks = read_org("| A | B |\n| C | D |\n", mut metadata)
+    assert write_document(blocks, .Html, true) == "<table>\n<tbody>\n<tr>\n<td>A</td>\n<td>B</td>\n</tr>\n<tr>\n<td>C</td>\n<td>D</td>\n</tr>\n</tbody>\n</table>\n"
+}

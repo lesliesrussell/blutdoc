@@ -1,0 +1,239 @@
+namespace blutdoc
+
+struct CslStyle {
+    macros: Map<str, HtmlNode> = Map.new(),
+    citation: HtmlNode,
+    bibliography: HtmlNode = HtmlNode {},
+    hanging: bool = false,
+    sort: Vec<HtmlNode> = [],
+}
+
+struct CslItem {
+    entry: BibEntry,
+    number: u64,
+    locator: str = "",
+    omit_author: bool = false,
+    html: bool = false,
+    bibliography: bool = false,
+    link_title: bool = false,
+}
+
+fn parse_csl(source: str) -> CslStyle fails { UsageError } {
+    let start = source.find("<style") ?? source.len()
+    let end = source.find("</style>") ?? source.len()
+    if start >= end { fail UsageError { message: "expected an independent CSL style" } }
+    let .Some(root) = html_tag(source, start) else { fail UsageError { message: "invalid CSL style" } }
+    if root.name != "style" || (root.attributes.get("class") ?? "") == "note" {
+        fail UsageError { message: "only in-text CSL styles are supported" }
+    }
+    let cursor = root.end
+    let open: Vec<str> = []
+    let nodes = html_nodes(source[0..end], mut cursor, mut open)
+    let style = CslStyle { citation: HtmlNode {} }
+    for node in nodes {
+        if node.name == "macro" {
+            let name = html_attribute(node, "name")
+            if !name.is_empty() { style.macros.insert(move name, node.clone()) }
+        } else if node.name == "citation" || node.name == "bibliography" {
+            for child in node.children {
+                if child.name == "layout" {
+                    if node.name == "citation" { style.citation = child.clone() }
+                    else { style.bibliography = child.clone() }
+                } else if child.name == "sort" && node.name == "bibliography" {
+                    style.sort = child.children.clone()
+                }
+            }
+            if node.name == "bibliography" { style.hanging = html_attribute(node, "hanging-indent") == "true" }
+        }
+    }
+    if style.citation.name.is_empty() { fail UsageError { message: "CSL citation layout is missing" } }
+    style
+}
+
+fn csl_variable(item: CslItem, name: str) -> str {
+    match name {
+        "citation-number" => "${item.number}",
+        "locator" => item.locator.clone(),
+        "title" => if item.entry.fields.contains("csl-type") { item.entry.title.clone() }
+            else { bib_cleanup(item.entry.fields.get("title") ?? item.entry.title.clone(), true) },
+        "author" => if item.omit_author { "" } else { item.entry.author.clone() },
+        "issued" => item.entry.year.clone(),
+        "publisher" => item.entry.publisher.clone(),
+        "container-title" => item.entry.fields.get("container-title") ?? (item.entry.fields.get("journal") ?? ""),
+        "publisher-place" => item.entry.fields.get("publisher-place") ?? (item.entry.fields.get("address") ?? ""),
+        "page" => item.entry.fields.get("page") ?? (item.entry.fields.get("pages") ?? ""),
+        "issue" => item.entry.fields.get("issue") ?? (item.entry.fields.get("number") ?? ""),
+        "URL" => item.entry.fields.get("url") ?? "",
+        "DOI" => item.entry.fields.get("doi") ?? "",
+        _ => item.entry.fields.get(name) ?? "",
+    }
+}
+
+fn csl_type(entry: BibEntry) -> str {
+    if entry.kind == "article" { "article-journal" }
+    else if entry.kind == "incollection" { "chapter" }
+    else { entry.kind.clone() }
+}
+
+fn csl_term(term: str, form: str) -> str {
+    match term {
+        "page" => if form == "short" { "p." } else { "page" },
+        "editor" => if form == "short" { "ed." } else { "editor" },
+        "no date" => if form == "short" { "n.d." } else { "no date" },
+        "and" => "and",
+        "et-al" => "et al.",
+        "accessed" => "accessed",
+        "in" => "in",
+        _ => term.clone(),
+    }
+}
+
+fn csl_format_text(text: str, node: HtmlNode) -> str {
+    match html_attribute(node, "text-case") {
+        "lowercase" => text.lower(),
+        "uppercase" => text.upper(),
+        "sentence" => bib_cleanup(text, true),
+        _ => text.clone(),
+    }
+}
+
+fn csl_affixes(text: str, node: HtmlNode, html: bool) -> str {
+    if text.is_empty() { return "" }
+    let prefix = html_attribute(node, "prefix")
+    let suffix = html_attribute(node, "suffix")
+    let body = text.clone()
+    if html_attribute(node, "quotes") == "true" { body = "“$body”" }
+    if html {
+        if html_attribute(node, "font-style") == "italic" { body = "<em>$body</em>" }
+        if html_attribute(node, "font-weight") == "bold" { body = "<strong>$body</strong>" }
+        if html_attribute(node, "vertical-align") == "sup" { body = "<sup>$body</sup>" }
+        if html_attribute(node, "vertical-align") == "sub" { body = "<sub>$body</sub>" }
+        "${html_escape_prose(prefix)}$body${html_escape_prose(suffix)}"
+    } else { "$prefix$body$suffix" }
+}
+
+fn csl_children(node: HtmlNode, item: CslItem, style: CslStyle, depth: u64) -> str {
+    let pieces: Vec<str> = []
+    for child in node.children {
+        let rendered = csl_node(child, item, style, depth + 1)
+        if !rendered.is_empty() { pieces.push(move rendered) }
+    }
+    let divider = html_attribute(node, "delimiter")
+    std.text.join(pieces, if item.html { html_escape_prose(divider) } else { divider.clone() })
+}
+
+fn csl_names(node: HtmlNode, item: CslItem, style: CslStyle, depth: u64) -> str {
+    let names = bib_names(csl_variable(item, html_attribute(node, "variable")))
+    if names.is_empty() {
+        for child in node.children {
+            if child.name == "substitute" {
+                for option in child.children {
+                    let value = csl_node(option, item, style, depth + 1)
+                    if !value.is_empty() { return value }
+                }
+            }
+        }
+        return ""
+    }
+    let attrs = HtmlNode {}
+    for child in node.children { if child.name == "name" { attrs = child.clone(); break } }
+    let join = attrs.attributes.get("delimiter") ?? ", "
+    let form = html_attribute(attrs, "form")
+    let conjunction = html_attribute(attrs, "and")
+    let order = html_attribute(attrs, "name-as-sort-order")
+    let limit = std.num.parse_u64(html_attribute(attrs, "et-al-min")) ?? 0
+    let first_names = std.num.parse_u64(html_attribute(attrs, "et-al-use-first")) ?? 1
+    let size = if limit > 0 && names.len() >= limit { std.num.min(first_names, names.len()) } else { names.len() }
+    let result = ""
+    for i in 0..size {
+        if i > 0 {
+            if i + 1 == size && size == names.len() && conjunction != "" {
+                if i > 1 { result.push(join.trim_end()) }
+                result.push(if conjunction == "symbol" { " & " } else { " and " })
+            } else { result.push(join) }
+        }
+        let person = names[i].clone()
+        let initialize = html_attribute(attrs, "initialize-with")
+        if !initialize.is_empty() && !person.given.is_empty() {
+            let initials = ""
+            for word in person.given.split(" ") {
+                if word.is_empty() { continue }
+                let end = word.floor_char_boundary(std.num.min(word.len(), 4))
+                let first: u64 = 1
+                while first < end && !word.is_char_boundary(first) { first = first + 1 }
+                initials.push(word[0..first])
+                initials.push(initialize)
+            }
+            person.given = initials.trim_end()
+        }
+        result.push(if form == "short" { cite_family(person) } else { cite_name(person, order == "all" || (order == "first" && i == 0)) })
+    }
+    if size < names.len() { result.push(" et al.") }
+    if item.html { html_escape_prose(result) } else { move result }
+}
+
+fn csl_condition(node: HtmlNode, item: CslItem) -> bool {
+    let tests: Vec<bool> = []
+    for variable in html_attribute(node, "variable").split(" ") {
+        if !variable.is_empty() { tests.push(!csl_variable(item, variable).is_empty()) }
+    }
+    for kind in html_attribute(node, "type").split(" ") {
+        if !kind.is_empty() { tests.push(csl_type(item.entry) == kind) }
+    }
+    if tests.is_empty() { return node.name == "else" }
+    let mode = html_attribute(node, "match")
+    if mode == "any" { tests.contains(true) }
+    else if mode == "none" { !tests.contains(true) }
+    else { !tests.contains(false) }
+}
+
+fn csl_node(node: HtmlNode, item: CslItem, style: CslStyle, depth: u64) -> str {
+    if depth >= 48 { return "" }
+    let text = match node.name {
+        "group" | "layout" | "macro" | "else" | "if" | "else-if" => csl_children(node, item, style, depth),
+        "choose" => {
+            let selected = ""
+            for branch in node.children {
+                if csl_condition(branch, item) { selected = csl_children(branch, item, style, depth); break }
+            }
+            selected
+        },
+        "names" => csl_names(node, item, style, depth),
+        "text" | "number" | "label" | "date" => {
+            let macro = html_attribute(node, "macro")
+            let variable = html_attribute(node, "variable")
+            let term = html_attribute(node, "term")
+            let raw = if node.name == "label" {
+                if csl_variable(item, variable).is_empty() { "" }
+                else { csl_term(if variable == "locator" { "page" } else { variable.clone() }, html_attribute(node, "form")) }
+            } else if !variable.is_empty() { csl_variable(item, variable) }
+            else if !term.is_empty() { csl_term(term, html_attribute(node, "form")) }
+            else { html_attribute(node, "value") }
+            let value = csl_format_text(raw, node)
+            if !macro.is_empty() {
+                if style.macros.get_view(macro) is .Some(contents) { csl_children(contents, item, style, depth) }
+                else { "" }
+            } else if item.html {
+                let escaped = html_escape_prose(value)
+                let doi = csl_variable(item, "DOI")
+                let url = if doi.is_empty() { csl_variable(item, "URL") } else { "https://doi.org/$doi" }
+                if item.bibliography && item.link_title && variable == "title" && !url.is_empty() {
+                    "<a href=\"${html_escape(url)}\">$escaped</a>"
+                } else { move escaped }
+            } else { move value }
+        },
+        _ => "",
+    }
+    csl_affixes(text, node, item.html)
+}
+
+fn csl_uses_link(node: HtmlNode, style: CslStyle, depth: u64) -> bool {
+    if depth >= 48 { return false }
+    let variable = html_attribute(node, "variable")
+    if variable == "URL" || variable == "DOI" { return true }
+    if style.macros.get_view(html_attribute(node, "macro")) is .Some(macro) {
+        if csl_uses_link(macro, style, depth + 1) { return true }
+    }
+    for child in node.children { if csl_uses_link(child, style, depth + 1) { return true } }
+    false
+}

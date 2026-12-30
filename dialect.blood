@@ -1,0 +1,590 @@
+namespace blutdoc
+
+fn dialect_task_state(line: str) -> u64 {
+    if line == "[ ]" || line.starts_with("[ ] ") { 1 }
+    else if line == "[x]" || line == "[X]" || line.starts_with("[x] ") ||
+        line.starts_with("[X] ") { 2 }
+    else { 0 }
+}
+
+fn dialect_task_html(content: str, state: u64, loose: bool) -> str {
+    let checked = if state == 2 { " checked=\"\"" } else { "" }
+    let standard = "<label><input type=\"checkbox\"$checked />"
+    if loose && content.starts_with("<p>") {
+        let end = content.find("</p>") ?? content.len()
+        return "<p>$standard${content[3..end]}</label>${content[end..content.len()]}"
+    }
+    let end = content.find("\n") ?? content.len()
+    "$standard${content[0..end]}</label>${content[end..content.len()]}"
+}
+
+fn dialect_task_groups(block: Block) -> Vec<Block> {
+    let groups: Vec<Block> = []
+    let group = Block { kind: block.kind, level: block.level, info: block.info.clone() }
+    let group_task = false
+    let number = block.level
+    for original in block.items {
+        let item = original.clone()
+        let state: u64 = if item.is_empty() || item[0].kind != .Paragraph || item[0].lines.is_empty() {
+            0
+        } else { dialect_task_state(item[0].lines[0]) }
+        let task = state > 0
+        if !group.items.is_empty() && task != group_task {
+            group.loose = group.loose || (block.loose && group.items.len() > 1)
+            groups.push(move group)
+            group = Block { kind: block.kind, level: number, info: block.info.clone() }
+        }
+        if task {
+            let line = item[0].lines[0]
+            item[0].lines[0] = line[3..line.len()].trim_start()
+            item[0].task_state = state
+        }
+        let paragraphs: u64 = 0
+        for child in item {
+            if child.kind == .Paragraph { paragraphs = paragraphs + 1 }
+        }
+        group.loose = group.loose || paragraphs > 1
+        group.items.push(move item)
+        group_task = task
+        number = number + 1
+    }
+    if !group.items.is_empty() {
+        group.loose = group.loose || (block.loose && group.items.len() > 1)
+        groups.push(move group)
+    }
+    groups
+}
+
+fn dialect_heading_slug(text: str) -> str {
+    let slug = ""
+    let whitespace = false
+    let plain = inline_text(text, false, 0).lower()
+    for scalar in plain.chars() {
+        if std.text.is_whitespace(scalar) {
+            if !whitespace { slug.push("-") }
+            whitespace = true
+        } else {
+            whitespace = false
+            if std.text.is_alphanumeric(scalar) || scalar == 45 || scalar == 95 {
+                std.text.push_char(mut slug, scalar)
+            }
+        }
+    }
+    slug
+}
+
+fn dialect_trim_uri(text: str, start: u64, end: u64) -> u64 {
+    let end = end
+    let opened: u64 = 0
+    let closed: u64 = 0
+    for i in start..end {
+        if text.byte(i) == 40 { opened = opened + 1 }
+        if text.byte(i) == 41 { closed = closed + 1 }
+    }
+    while end > start {
+        let byte = text.byte(end - 1)
+        if byte == 41 && closed > opened {
+            closed = closed - 1
+        } else if byte != 46 && byte != 44 && byte != 58 && byte != 59 &&
+            byte != 33 && byte != 63 && byte != 42 && byte != 126 && byte != 93 {
+            break
+        }
+        end = end - 1
+    }
+    end
+}
+
+fn dialect_ascii_alphanumeric(byte: u8) -> bool {
+    html_letter(byte) || (byte >= 48 && byte <= 57)
+}
+
+fn dialect_bare_link(text: str, start: u64) -> Option<(str, str, u64)> {
+    if start > 0 {
+        let previous = text.byte(start - 1)
+        if previous != 32 && previous != 9 && previous != 10 && previous != 40 &&
+            previous != 42 && previous != 95 && previous != 126 { return .None }
+    }
+    let remaining = text[start..text.len()]
+    let web = remaining.starts_with("http://") || remaining.starts_with("https://")
+    let www = remaining.starts_with("www.")
+    let end = start
+    if web || www {
+        while end < text.len() {
+            let byte = text.byte(end)
+            if html_space(byte) || byte == 60 || byte == 62 || byte == 34 { break }
+            end = end + 1
+        }
+    } else {
+        while end < text.len() {
+            let byte = text.byte(end)
+            if !dialect_ascii_alphanumeric(byte) && byte != 43 && byte != 45 &&
+                byte != 46 && byte != 64 && byte != 95 { break }
+            end = end + 1
+        }
+    }
+    end = dialect_trim_uri(text, start, end)
+    if end <= start { return .None }
+    let value = text[start..end].clone()
+    if web || www {
+        let domain_start = if value.starts_with("https://") { 8 } else if web { 7 } else { 0 }
+        if domain_start >= value.len() { return .None }
+        let host = value[domain_start..value.len()].clone().split("/")[0].clone()
+        if !host.contains(".") { return .None }
+        let url = if www { "http://$value" } else { value.clone() }
+        return .Some((value, url, end))
+    }
+    let addresses = value.split("@")
+    if addresses.len() != 2 || addresses[0].is_empty() || addresses[0].ends_with(".") ||
+        !addresses[1].contains(".") || addresses[1].starts_with(".") ||
+        addresses[1].ends_with(".") || addresses[1].contains("+") {
+        return .None
+    }
+    .Some((value.clone(), "mailto:$value", end))
+}
+
+fn dialect_link_markup(label: str, url: str) -> str {
+    "[${html_literal(label)}]${html_link_destination(url, "")}"
+}
+
+fn dialect_inlines(text: str, name: str) -> str {
+    let result = ""
+    let gfm = name == "gfm"
+    let commonmark = name == "commonmark"
+    let extended = name == "commonmark_x"
+    let cursor: u64 = 0
+    while cursor < text.len() {
+        let byte = text.byte(cursor)
+        if byte == 92 && cursor + 1 < text.len() && text.byte(cursor + 1) < 128 {
+            result.push(text[cursor..cursor + 2])
+            cursor = cursor + 2
+            continue
+        }
+        if byte == 96 {
+            let run = fence_length(text[cursor..text.len()], byte)
+            let close = code_span_end(text, cursor + run, run)
+            let end = if close < text.len() { close + run } else { cursor + run }
+            result.push(text[cursor..end])
+            cursor = end
+            continue
+        }
+        if byte == 91 {
+            if link_target(text, cursor) is .Some(link) {
+                result.push(text[cursor..link.end])
+                cursor = link.end
+                continue
+            }
+        }
+        if byte == 60 {
+            if automatic_link(text, cursor) is .Some((label, target, _, end)) {
+                result.push(dialect_link_markup(label, target))
+                cursor = end
+                continue
+            }
+            if html_tag(text, cursor) is .Some(tag) {
+                result.push(text[cursor..tag.end])
+                cursor = tag.end
+                continue
+            }
+        }
+        if gfm && (dialect_ascii_alphanumeric(byte) || byte == 95) {
+            if dialect_bare_link(text, cursor) is .Some((label, target, end)) {
+                result.push(dialect_link_markup(label, target))
+                cursor = end
+                continue
+            }
+        }
+        if (byte == 42 || byte == 95) && (byte != 95 || cursor == 0 || !emphasis_word(text, cursor - 1)) {
+            let run = fence_length(text[cursor..text.len()], byte)
+            if run == 3 {
+                let start = cursor + run
+                let close = inline_emphasis_end(text, start, run, byte)
+                if close < text.len() && !html_space(text.byte(start)) {
+                    result.push("_**")
+                    result.push(text[start..close])
+                    result.push("**_")
+                    cursor = close + run
+                    continue
+                }
+            }
+        }
+        if byte == 126 && !extended {
+            let run = fence_length(text[cursor..text.len()], byte)
+            for _ in 0..run {
+                if commonmark || run != 2 { result.push("\\") }
+                result.push("~")
+            }
+            cursor = cursor + run
+            continue
+        }
+        if byte == 94 && !extended { result.push("\\") }
+        if byte == 32 || byte == 9 {
+            let end = cursor + 1
+            while end < text.len() && (text.byte(end) == 32 || text.byte(end) == 9) {
+                end = end + 1
+            }
+            result.push(if end == text.len() && end - cursor >= 2 { "  " } else { " " })
+            cursor = end
+            continue
+        }
+        let end = cursor + 1
+        while end < text.len() && !text.is_char_boundary(end) { end = end + 1 }
+        result.push(text[cursor..end])
+        cursor = end
+    }
+    result
+}
+
+fn dialect_table_separator(line: str) -> bool {
+    let pipe = false
+    let dash = false
+    for i in 0..line.len() {
+        let byte = line.byte(i)
+        if byte == 124 { pipe = true }
+        else if byte == 45 { dash = true }
+        else if byte != 58 && byte != 62 && byte != 32 && byte != 9 { return false }
+    }
+    pipe && dash
+}
+
+fn dialect_source(source: str, name: str) -> str {
+    if name == "commonmark_x" { return source.clone() }
+    let output = ""
+    let marker: u8 = 0
+    let fence: u64 = 0
+    for line in source.lines() {
+        let previous = fence
+        let in_fence = reference_fence(line, mut marker, mut fence)
+        if in_fence && previous == 0 {
+            let trimmed = line.trim_start()
+            let opener = fence_length(trimmed, marker)
+            let info = trimmed[opener..trimmed.len()].trim()
+            if info.starts_with("{") {
+                let first = info.split(" ")[0].clone()
+                let closing = line.len() - trimmed.len() + opener
+                output.push("${line[0..closing]}$first\n")
+            } else { output.push("$line\n") }
+        } else if in_fence {
+            output.push("$line\n")
+        } else {
+            if name == "commonmark" && dialect_table_separator(line) {
+                output.push(line.replace("|", "\\|"))
+            } else if line.trim_end().ends_with("}") && line.contains(" {") {
+                let at = line.find(" {") ?? line.len()
+                if parse_attributes(line[at + 1..line.trim_end().len()].clone()).is_some() {
+                    output.push(line[0..at + 1])
+                    output.push("\\")
+                    output.push(line[at + 1..line.len()])
+                } else { output.push(line) }
+            } else { output.push(line) }
+            output.push("\n")
+        }
+    }
+    output
+}
+
+fn dialect_blocks(source: Vec<Block>, name: str, mut ids: Set<str>) -> Vec<Block> {
+    let result: Vec<Block> = []
+    for original in source {
+        let block = original.clone()
+        if block.kind == .Paragraph || block.kind == .Heading {
+            for i in 0..block.lines.len() { block.lines[i] = dialect_inlines(block.lines[i], name) }
+            if block.kind == .Paragraph { block.html_origin = true }
+            if block.kind == .Heading && name == "commonmark" { block.omit_auto_id = true }
+            else if block.kind == .Heading && block.identifier.is_empty() {
+                let base = dialect_heading_slug(std.text.join(block.lines, " "))
+                let identifier = base.clone()
+                let suffix: u64 = 1
+                while ids.contains(identifier) {
+                    identifier = "$base-$suffix"
+                    suffix = suffix + 1
+                }
+                block.identifier = identifier.clone()
+                block.explicit_id = !identifier.is_empty()
+                block.omit_auto_id = identifier.is_empty()
+                let _ = ids.insert(move identifier)
+            }
+        }
+        if block.kind == .Table {
+            block.caption = dialect_inlines(block.caption, name)
+            for row in mut block.rows {
+                for i in 0..row.len() { row[i] = dialect_inlines(row[i], name) }
+            }
+        }
+        block.children = dialect_blocks(block.children, name, mut ids)
+        for i in 0..block.items.len() { block.items[i] = dialect_blocks(block.items[i], name, mut ids) }
+        let has_tasks = false
+        if name != "commonmark" && (block.kind == .BulletList || block.kind == .OrderedList) {
+            for item in block.items {
+                if !item.is_empty() && item[0].kind == .Paragraph && !item[0].lines.is_empty() &&
+                    dialect_task_state(item[0].lines[0]) > 0 { has_tasks = true }
+            }
+        }
+        if has_tasks {
+            let groups = dialect_task_groups(block)
+            for group in move groups { result.push(move group) }
+        } else { result.push(move block) }
+    }
+    result
+}
+
+fn dialect_raw_block(lines: Vec<str>, start: u64) -> u64 {
+    let line = lines[start].trim_start()
+    let delimiter = ""
+    if line.starts_with("<!--") { delimiter = "-->" }
+    else if line.starts_with("<?") { delimiter = "?>" }
+    else if line.starts_with("<![CDATA[") { delimiter = "]]>" }
+    else if line.starts_with("<!") { delimiter = ">" }
+    else if html_tag(line, 0) is .Some(tag) {
+        let name = tag.name
+        if !tag.closing && (name == "script" || name == "style" || name == "pre" || name == "textarea") {
+            delimiter = "</$name>"
+        } else if !html_block_element(name) { return start }
+    } else { return start }
+    let end = start
+    if delimiter.is_empty() {
+        while end < lines.len() && !lines[end].trim().is_empty() { end = end + 1 }
+    } else {
+        while end < lines.len() {
+            let found = lines[end].lower().contains(delimiter)
+            end = end + 1
+            if found { break }
+        }
+    }
+    end
+}
+
+fn dialect_direct_blocks(source: str) -> Vec<Block> {
+    let lines = source.lines()
+    let blocks: Vec<Block> = []
+    let pending = ""
+    let cursor: u64 = 0
+    let marker: u8 = 0
+    let fence: u64 = 0
+    while cursor < lines.len() {
+        let line = lines[cursor]
+        let fenced = reference_fence(line, mut marker, mut fence)
+        let end = if !fenced && indentation(line) <= 3 && line.trim_start().starts_with("<") {
+            dialect_raw_block(lines, cursor)
+        } else { cursor }
+        if end > cursor {
+            let parsed = read_blocks(pending, true, 0)
+            for block in move parsed { blocks.push(move block) }
+            pending = ""
+            let raw = lines.slice(cursor, end)
+            raw.push("")
+            blocks.push(Block { kind: .RawHtml, lines: raw })
+            cursor = end
+        } else {
+            pending.push(line)
+            pending.push("\n")
+            cursor = cursor + 1
+        }
+    }
+    let parsed = read_blocks(pending, true, 0)
+    for block in move parsed { blocks.push(move block) }
+    blocks
+}
+
+fn read_dialect(source: str, name: str) -> Vec<Block> {
+    let ids: Set<str> = Set.new()
+    let normalized = source.replace("\r\n", "\n").replace("\r", "\n")
+    let prepared = resolve_references(dialect_source(normalized, name))
+    dialect_blocks(dialect_direct_blocks(prepared), name, mut ids)
+}
+
+fn dialect_output_inlines(text: str, name: str, depth: u64) -> str {
+    if depth >= 32 { return text.clone() }
+    let output = ""
+    let i: u64 = 0
+    while i < text.len() {
+        let byte = text.byte(i)
+        if byte == 92 && i + 1 < text.len() && text.byte(i + 1) < 128 {
+            output.push(text[i..i + 2])
+            i = i + 2
+            continue
+        }
+        if byte == 96 {
+            let count = fence_length(text[i..text.len()], byte)
+            let close = code_span_end(text, i + count, count)
+            let end = if close < text.len() { close + count } else { i + count }
+            output.push(text[i..end])
+            i = end
+            continue
+        }
+        if byte == 91 {
+            if link_target(text, i) is .Some(target) {
+                let label = inline_text(target.label, false, 0)
+                if (i == 0 || text.byte(i - 1) != 33) && target.title.is_empty() &&
+                    (target.url == label || target.url == "mailto:$label") {
+                    output.push("<$label>")
+                } else { output.push(text[i..target.end]) }
+                i = target.end
+                continue
+            }
+        }
+        if byte == 94 || byte == 126 {
+            if inline_decoration(text, i) is .Some(span) {
+                if name == "commonmark" || (name == "gfm" && span.kind != .Strike) {
+                    let tag = match span.kind {
+                        .Strike => "s",
+                        .Sub => "sub",
+                        .Super => "sup",
+                    }
+                    let content = dialect_output_inlines(span.content, name, depth + 1)
+                    output.push("<$tag>$content</$tag>")
+                } else { output.push(text[i..span.end]) }
+                i = span.end
+                continue
+            }
+        }
+        let end = i + 1
+        while end < text.len() && !text.is_char_boundary(end) { end = end + 1 }
+        output.push(text[i..end])
+        i = end
+    }
+    output
+}
+
+fn dialect_output_table(block: Block, name: str) -> Block {
+    let widths: Vec<u64> = Vec.filled(block.align.len(), 1)
+    let values: Vec<Vec<str>> = []
+    for row in block.rows {
+        let cells: Vec<str> = []
+        for col in 0..widths.len() {
+            let value = if col < row.len() {
+                dialect_output_inlines(row[col], name, 0).replace("\\|", "|").replace("|", "\\|")
+            } else { "" }
+            widths[col] = std.num.max(widths[col], std.text.str_width(value))
+            cells.push(move value)
+        }
+        values.push(move cells)
+    }
+    let lines: Vec<str> = []
+    for i in 0..values.len() {
+        let row = "|"
+        for col in 0..widths.len() {
+            let value = values[i][col]
+            let padding = widths[col] - std.text.str_width(value)
+            let left = match block.align[col] {
+                .Right => padding,
+                .Center => padding / 2,
+                _ => 0,
+            }
+            for _ in 0..left + 1 { row.push(" ") }
+            row.push(value)
+            for _ in 0..padding - left + 1 { row.push(" ") }
+            row.push("|")
+        }
+        lines.push(move row)
+        if i == 0 {
+            let header = "|"
+            for col in 0..widths.len() {
+                let align = block.align[col]
+                for j in 0..widths[col] + 2 {
+                    let start = j == 0 && (align == .Left || align == .Center)
+                    let end = j == widths[col] + 1 && (align == .Right || align == .Center)
+                    header.push(if start || end { ":" } else { "-" })
+                }
+                header.push("|")
+            }
+            lines.push(move header)
+        }
+    }
+    if !block.caption.is_empty() {
+        lines.push("")
+        lines.push("Table: ${block.caption}")
+    }
+    Block { kind: .RawHtml, lines }
+}
+
+fn dialect_output_blocks(blocks: Vec<Block>, name: str, markdown: bool) -> Vec<Block> {
+    let output: Vec<Block> = []
+    let extended = name == "commonmark_x"
+    for original in blocks {
+        let block = original.clone()
+        if block.kind == .Table {
+            if name == "commonmark" {
+                let rendered = write_document([move block], .Html, markdown)
+                output.push(Block { kind: .RawHtml, lines: rendered.lines() })
+            } else { output.push(dialect_output_table(block, name)) }
+            continue
+        }
+        if block.kind == .Heading && !extended {
+            block.identifier = ""
+            block.classes = []
+            block.attributes = []
+            block.explicit_id = false
+        }
+        if block.kind == .Code {
+            if !extended && block.info.is_empty() && !block.classes.is_empty() {
+                block.info = " ${block.classes[0]}"
+            } else if extended && !block.info.is_empty() {
+                block.info = " ${block.info}"
+            }
+            if !extended {
+                block.identifier = ""
+                block.classes = []
+                block.attributes = []
+            }
+            if block.info.is_empty() && block.identifier.is_empty() &&
+                block.classes.is_empty() && block.attributes.is_empty() {
+                let code: Vec<str> = []
+                for line in block.lines { code.push("    $line") }
+                output.push(Block { kind: .RawHtml, lines: code })
+                continue
+            }
+        }
+        if block.kind == .Figure || (markdown && block.kind == .Paragraph &&
+            !block.html_origin && block.lines.len() == 1 && block.lines[0].starts_with("![")) {
+            let figure = block.kind == .Figure || dialect_implicit_figure(block.lines[0])
+            if figure {
+                let rendered = write_document([move block], .Html, markdown)
+                output.push(Block { kind: .RawHtml, lines: rendered.lines() })
+                continue
+            }
+        }
+        if markdown && (block.kind == .Paragraph || block.kind == .Heading) {
+            for i in 0..block.lines.len() {
+                block.lines[i] = dialect_output_inlines(block.lines[i], name, 0)
+            }
+        }
+        if name == "commonmark" && block.kind == .Paragraph && block.task_state > 0 && !block.lines.is_empty() {
+            let marker = if block.task_state == 2 { "☒" } else { "☐" }
+            block.lines[0] = "$marker ${block.lines[0]}"
+            block.task_state = 0
+        }
+        block.children = dialect_output_blocks(block.children, name, markdown)
+        if markdown && (block.kind == .BulletList || block.kind == .OrderedList) {
+            let has_tasks = false
+            for item in block.items {
+                if !item.is_empty() && item[0].kind == .Paragraph && !item[0].lines.is_empty() &&
+                    dialect_task_state(item[0].lines[0]) > 0 { has_tasks = true }
+            }
+            if has_tasks {
+                let groups = dialect_task_groups(block)
+                for group in move groups {
+                    for i in 0..group.items.len() {
+                        group.items[i] = dialect_output_blocks(group.items[i], name, markdown)
+                    }
+                    output.push(move group)
+                }
+                continue
+            }
+        }
+        for i in 0..block.items.len() {
+            block.items[i] = dialect_output_blocks(block.items[i], name, markdown)
+        }
+        output.push(move block)
+    }
+    output
+}
+
+fn dialect_implicit_figure(line: str) -> bool {
+    if link_target(line, 1) is .Some(target) {
+        target.end == line.len() && !target.label.is_empty()
+    } else { false }
+}
+
+fn write_dialect(blocks: Vec<Block>, name: str, markdown: bool, mut notes: NoteState) -> str {
+    write_document_notes(dialect_output_blocks(blocks, name, markdown), .Markdown, markdown, mut notes)
+}

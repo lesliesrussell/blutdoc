@@ -1,0 +1,29 @@
+#+TITLE: Quarterly survey
+#+AUTHOR: Ada
+
+* Field notes
+:PROPERTIES:
+:CUSTOM_ID: field-notes
+:CLASS: report
+:END:
+
+A /brief/ *important* report with ~code~, +deleted+ text, H_{2}O, and x^{2}.
+[[file:notes.html][Notes]] and https://example.org.
+
+- First
+  - Nested
+- Second
+
+#+begin_quote
+A quoted paragraph.
+#+end_quote
+
+#+name: example
+#+begin_src python
+  x = 1
+    y = 2
+#+end_src
+
+| Region | Value |
+|--------+-------|
+| North  | *A*   |

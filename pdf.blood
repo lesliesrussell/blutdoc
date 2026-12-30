@@ -1,0 +1,124 @@
+namespace blutdoc
+
+// PDF literal strings escape delimiters and use octal bytes for WinAnsi.
+fn pdf_string(text: str) -> str {
+    let digits = "01234567"
+    let result = "("
+    for rune in text.chars() {
+        let scalar: u64 = match rune.to_u64() {
+            8364 => 128,
+            8230 => 133,
+            8216 => 145,
+            8217 => 146,
+            8220 => 147,
+            8221 => 148,
+            8226 => 149,
+            8211 => 150,
+            8212 => 151,
+            _ => rune.to_u64(),
+        }
+        if scalar == 40 || scalar == 41 || scalar == 92 {
+            result.push("\\")
+        }
+        if scalar >= 32 && scalar <= 126 {
+            result.push(std.text.from_utf8_slice([scalar.to_u8()]) ?? "?")
+        } else if scalar >= 128 && scalar <= 255 {
+            let a = scalar / 64
+            let b = scalar / 8 % 8
+            let c = scalar % 8
+            result.push("\\")
+            result.push(digits[a..a + 1])
+            result.push(digits[b..b + 1])
+            result.push(digits[c..c + 1])
+        } else {
+            result.push("?")
+        }
+    }
+    result.push(")")
+    result
+}
+
+fn pdf_page_text(mut pages: Vec<str>, mut page: str, mut y: u64, line: str, size: u64) {
+    if y < 54 {
+        pages.push(page.clone())
+        page = ""
+        y = 738
+    }
+    page.push("BT /F1 $size Tf 54 $y Td ${pdf_string(line)} Tj ET\n")
+    y = y - (size + 5)
+}
+
+fn pdf_wrap_line(mut pages: Vec<str>, mut page: str, mut y: u64, line: str, size: u64) {
+    let width: u64 = 84 * 10 / size
+    let start: u64 = 0
+    while line.len() - start > width {
+        let end = line.floor_char_boundary(start + width)
+        let split = end
+        while split > start && line.byte(split - 1) != 32 { split = split - 1 }
+        if split <= start + width / 2 { split = end }
+        pdf_page_text(mut pages, mut page, mut y, line[start..split], size)
+        start = split
+    }
+    pdf_page_text(mut pages, mut page, mut y, line[start..line.len()], size)
+}
+
+fn write_pdf(blocks: Vec<Block>, markdown: bool) -> str {
+    let notes = NoteState {}
+    write_pdf_notes(blocks, markdown, mut notes)
+}
+
+fn write_pdf_notes(blocks: Vec<Block>, markdown: bool, mut notes: NoteState) -> str {
+    let pages: Vec<str> = []
+    let page = ""
+    let y: u64 = 738
+    let ids: Set<str> = Set.new()
+    for block in blocks {
+        let size: u64 = if block.kind == .Heading { if block.level == 1 { 18 } else { 14 } } else { 10 }
+        let text = ""
+        if block.kind == .Heading || block.kind == .Paragraph {
+            text = display_with_notes(std.text.join(block.lines, if markdown { "\n" } else { " " }), .Plain, markdown, mut notes)
+        } else {
+            write_blocks([block.clone()], .Plain, markdown, false, mut ids, mut notes, mut text)
+        }
+        for line in text.lines() { pdf_wrap_line(mut pages, mut page, mut y, line, size) }
+        if y >= 54 { y = y - 8 }
+    }
+    let endnotes = ""
+    write_notes(mut notes, .Plain, mut ids, mut endnotes)
+    let bibliography = ""
+    write_bibliography(notes.citations, .Plain, mut bibliography)
+    for line in bibliography.lines() { pdf_wrap_line(mut pages, mut page, mut y, line, 10) }
+    for line in endnotes.lines() { pdf_wrap_line(mut pages, mut page, mut y, line, 10) }
+    if !page.is_empty() || pages.is_empty() { pages.push(move page) }
+
+    let pdf = "%PDF-1.4\n"
+    let offsets: Vec<u64> = []
+    pdf_object(mut pdf, mut offsets, "<< /Type /Catalog /Pages 2 0 R >>")
+    let kids = ""
+    for i in 0..pages.len() { kids.push("${4 + i * 2} 0 R ") }
+    pdf_object(mut pdf, mut offsets, "<< /Type /Pages /Count ${pages.len()} /Kids [$kids] >>")
+    pdf_object(mut pdf, mut offsets, "<< /Type /Font /Subtype /Type1 /BaseFont /Courier /Encoding /WinAnsiEncoding >>")
+    for i in 0..pages.len() {
+        let stream = pages[i]
+        let contents = 5 + i * 2
+        pdf_object(mut pdf, mut offsets, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents $contents 0 R >>")
+        pdf_object(mut pdf, mut offsets, "<< /Length ${stream.len()} >>\nstream\n${stream}endstream")
+    }
+    let xref = pdf.len()
+    let count = offsets.len() + 1
+    pdf.push("xref\n0 $count\n0000000000 65535 f \n")
+    for offset in offsets {
+        let decimal = "$offset"
+        if decimal.len() < 10 {
+            for _ in decimal.len()..10 { pdf.push("0") }
+        }
+        pdf.push("$decimal 00000 n \n")
+    }
+    pdf.push("trailer\n<< /Size $count /Root 1 0 R >>\nstartxref\n$xref\n%%EOF\n")
+    pdf
+}
+
+fn pdf_object(mut pdf: str, mut offsets: Vec<u64>, body: str) {
+    offsets.push(pdf.len())
+    pdf.push("${offsets.len()} 0 obj\n$body\nendobj\n")
+}

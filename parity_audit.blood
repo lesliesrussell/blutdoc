@@ -1,0 +1,321 @@
+namespace blutdoc.parity
+
+struct Fixture {
+    name: str,
+    file: str,
+    more_files: Vec<str> = [],
+    from: str = "markdown",
+    to: str = "html",
+    args: Vec<str> = [],
+    required: bool = false,
+}
+
+fn execute(program: str, args: Vec<str>) -> std.sys.Output
+    needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let command = std.sys.command(program)
+    command.args = args.clone()
+    command.timeout_ns = 15_000_000_000
+    std.sys.Process.run(command)?
+}
+
+fn first_line(output: str) -> str {
+    let end = output.find("\n") ?? output.len()
+    output[0..end].trim()
+}
+
+fn long_flags(help: str) -> Vec<str> {
+    let flags: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    for line in help.lines() {
+        let i: u64 = 0
+        while i + 2 < line.len() {
+            if line.byte(i) != 45 || line.byte(i + 1) != 45 {
+                i = i + 1
+                continue
+            }
+            let start = i
+            i = i + 2
+            while i < line.len() && is_option_byte(line.byte(i)) { i = i + 1 }
+            if i > start + 2 {
+                let flag = line[start..i].clone()
+                if !seen.contains(flag) {
+                    seen.insert(flag.clone())
+                    flags.push(move flag)
+                }
+            }
+        }
+    }
+    flags
+}
+
+fn is_option_byte(byte: u8) -> bool {
+    (byte >= 97 && byte <= 122) || (byte >= 48 && byte <= 57) || byte == 45
+}
+
+fn report_inventory(title: str, reference: Vec<str>, local: Vec<str>) needs { std.sys.Stdio }
+    fails { std.sys.IoError } {
+    let shared: Vec<str> = []
+    let missing: Vec<str> = []
+    let extra: Vec<str> = []
+    for entry in reference {
+        if entry.is_empty() { continue }
+        if local.contains(entry) { shared.push(entry.clone()) }
+        else { missing.push(entry.clone()) }
+    }
+    for entry in local {
+        if !entry.is_empty() && !reference.contains(entry) { extra.push(entry.clone()) }
+    }
+    let listed = std.text.join(shared, ", ")
+    let gaps = std.text.join(missing, ", ")
+    let extras = std.text.join(extra, ", ")
+    std.sys.Stdio.write_out("\n$title\n  Advertised by both (${shared.len()}): $listed\n")?
+    std.sys.Stdio.write_out("  Pandoc only (${missing.len()}): $gaps\n")?
+    if !extra.is_empty() {
+        std.sys.Stdio.write_out("  blutdoc only (${extra.len()}): $extras\n")?
+    }
+}
+
+fn fixture_args(fixture: Fixture, oracle: bool) -> Vec<str> {
+    let args: Vec<str> = ["-f", fixture.from.clone(), "-t", fixture.to.clone(), "--wrap=none"]
+    args.push("--syntax-highlighting=none")
+    for arg in fixture.args { args.push(arg.clone()) }
+    args.push("--")
+    args.push(fixture.file.clone())
+    for file in fixture.more_files { args.push(file.clone()) }
+    args
+}
+
+fn show_fixture_line(lines: Vec<str>, index: u64) -> str {
+    if index >= lines.len() { return "<end of output>" }
+    let line = lines[index]
+    if line.len() <= 160 { return line.clone() }
+    let end = line.floor_char_boundary(160)
+    "${line[0..end]}…"
+}
+
+fn equal_json_values(left: std.json.Value, right: std.json.Value) -> bool {
+    if left.len() != right.len() { return false }
+    match left {
+        .Object { keys, values } => {
+            if !right.is_object() { return false }
+            for i in 0..keys.len() {
+                let .Some(value) = right.get_view(keys[i]) else { return false }
+                if !equal_json_values(values[i], value) { return false }
+            }
+            true
+        },
+        .List { items } => {
+            if !right.is_array() { return false }
+            for i in 0..items.len() {
+                let .Some(value) = right.at_view(i) else { return false }
+                if !equal_json_values(items[i], value) { return false }
+            }
+            true
+        },
+        _ => left == right,
+    }
+}
+
+fn equal_output(left: str, right: str, format: str) -> bool {
+    if left == right { return true }
+    if format != "json" && format != "csljson" && format != "ipynb" { return false }
+    try {
+        equal_json_values(std.json.Value.parse(left)?, std.json.Value.parse(right)?)
+    } catch {
+        _ => false,
+    }
+}
+
+fn compare_fixture(fixture: Fixture, target: str, oracle: str) -> bool
+    needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.sys.Nonzero } {
+    let expected = execute(oracle, fixture_args(fixture, true))?
+    try {
+        let actual = execute(target, fixture_args(fixture, false))?
+        if equal_output(actual.stdout, expected.stdout, fixture.to) {
+            std.sys.Stdio.write_out("  MATCH  ${fixture.name}\n")?
+            true
+        } else {
+            let left = expected.stdout.lines()
+            let right = actual.stdout.lines()
+            let i: u64 = 0
+            while i < left.len() && i < right.len() && left[i] == right[i] { i = i + 1 }
+            let kind = if fixture.required { "FAIL" } else { "GAP" }
+            let detail = if i == left.len() && i == right.len() { "line endings differ" }
+                else { "first differing line ${i + 1}" }
+            std.sys.Stdio.write_out("  $kind  ${fixture.name} ($detail)\n")?
+            if i < left.len() || i < right.len() {
+                std.sys.Stdio.write_out("        Pandoc:  ${show_fixture_line(left, i)}\n")?
+                std.sys.Stdio.write_out("        blutdoc: ${show_fixture_line(right, i)}\n")?
+            }
+            false
+        }
+    } catch {
+        std.sys.Nonzero { output } => {
+            let kind = if fixture.required { "FAIL" } else { "GAP" }
+            let reason = first_line(output.stderr)
+            std.sys.Stdio.write_out("  $kind  ${fixture.name} ($reason)\n")?
+            false
+        },
+        _ => ?,
+    }
+}
+
+fn archive_readable(format: str, target: str, oracle: str) -> bool
+    needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio }
+    fails { std.sys.IoError, std.sys.Nonzero } {
+    let directory = std.r#test.TempDir.with_prefix("blutdoc-archives")?
+    let path = directory.path()
+    defer std.r#test.TempDir.close(move directory)?
+    let generated = std.path.join(path, "generated.$format")
+    let reference = std.path.join(path, "reference.$format")
+    let fixture = "parity-fixtures/blocks.md"
+    let _ = execute(target, ["-f", "markdown", "-t", format.clone(), "-o", generated.clone(), fixture.clone()])?
+    let _ = execute(oracle, ["-f", "markdown", "-t", format.clone(), "-o", reference.clone(), fixture.clone()])?
+    let reopened = execute(oracle, ["-f", format.clone(), "-t", "plain", "--wrap=none", generated])?
+    let expected = execute(oracle, ["-f", format.clone(), "-t", "plain", "--wrap=none", reference.clone()])?
+    let received = execute(target, ["-f", format.clone(), "-t", "plain", "--wrap=none", reference])?
+    let same_reader = if format == "odt" {
+        received.stdout.contains("A brief report with important findings") &&
+            received.stdout.contains("A nested quotation.") && received.stdout.contains("<&>")
+    } else { received.stdout == expected.stdout }
+    let preserved_body = reopened.stdout.contains("A brief report with important findings") &&
+        reopened.stdout.contains("A nested quotation.") && reopened.stdout.contains("<&>")
+    let ok = same_reader && preserved_body
+    let label = if ok { "MATCH" } else { "FAIL" }
+    std.sys.Stdio.write_out("  $label  $format archive interoperability\n")?
+    ok
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        try {
+            let args = std.os.args()
+            let target = args.get_cloned(0) ?? "./blutdoc"
+            let oracle = args.get_cloned(1) ?? "pandoc"
+            let local_version = execute(target, ["--version"])?
+            let reference_version = execute(oracle, ["--version"])?
+            let local_name = first_line(local_version.stdout)
+            let reference_name = first_line(reference_version.stdout)
+            std.sys.Stdio.write_out("$local_name vs $reference_name\nInventory follows each program's advertised surface. Advertisement alone does not establish behavioral parity.\n")?
+            let local_help = execute(target, ["--help"])?
+            let oracle_help = execute(oracle, ["--help"])?
+            report_inventory("Long CLI options", long_flags(oracle_help.stdout), long_flags(local_help.stdout))?
+            for direction in ["input", "output"] {
+                let option = "--list-$direction-formats"
+                let reference = execute(oracle, [option.clone()])?
+                let local = execute(target, [option.clone()])?
+                report_inventory("$direction formats", reference.stdout.lines(), local.stdout.lines())?
+            }
+
+            std.sys.Stdio.write_out("\nStdout fixtures (unwrapped, Pandoc highlighting off; JSON compared structurally)\n")?
+            let fixtures: Vec<Fixture> = [
+                Fixture { name: "Markdown blocks to HTML", file: "parity-fixtures/blocks.md", required: true },
+                Fixture { name: "Markdown blocks to plain", file: "parity-fixtures/blocks.md", to: "plain", required: true },
+                Fixture { name: "Table and image to HTML", file: "parity-fixtures/table-and-image.md", required: true },
+                Fixture { name: "README to HTML", file: "README.md", required: true },
+                Fixture { name: "Markdown blocks to Pandoc JSON", file: "parity-fixtures/blocks.md", to: "json", required: true },
+                Fixture { name: "Table and image to Pandoc JSON", file: "parity-fixtures/table-and-image.md", to: "json", required: true },
+                Fixture { name: "Pandoc JSON blocks to HTML", file: "parity-fixtures/pandoc-blocks.json", from: "json", required: true },
+                Fixture { name: "Pandoc JSON blocks to plain", file: "parity-fixtures/pandoc-blocks.json", from: "json", to: "plain", required: true },
+                Fixture { name: "Pandoc JSON table and image round trip", file: "parity-fixtures/pandoc-table-and-image.json", from: "json", to: "json", required: true },
+                Fixture { name: "Pandoc JSON table and image to HTML", file: "parity-fixtures/pandoc-table-and-image.json", from: "json", required: true },
+                Fixture { name: "Pandoc JSON table to plain", file: "parity-fixtures/pandoc-table-and-image.json", from: "json", to: "plain", required: true },
+                Fixture { name: "Pandoc JSON metadata", file: "parity-fixtures/metadata.md", to: "json", args: [
+                    "--metadata=enabled", "--metadata=title=From command",
+                ], required: true },
+                Fixture { name: "Standalone HTML", file: "parity-fixtures/blocks.md", args: ["--standalone"] },
+                Fixture { name: "ASCII HTML (--ascii)", file: "parity-fixtures/utf8.md", args: ["--ascii"], required: true },
+                Fixture { name: "CRLF output (--eol)", file: "parity-fixtures/blocks.md", args: ["--eol=crlf"], required: true },
+                Fixture { name: "Heading shift (--shift-heading-level-by)", file: "parity-fixtures/blocks.md", args: ["--shift-heading-level-by=1"], required: true },
+                Fixture { name: "Custom template and metadata", file: "parity-fixtures/metadata.md", required: true, args: [
+                    "--template=parity-fixtures/template.html", "--metadata=title=New & notes", "--variable=tagline:Example",
+                ] },
+                Fixture { name: "HTML document metadata", file: "parity-fixtures/html-metadata.html", from: "html", to: "json", required: true },
+                Fixture { name: "Empty Markdown input", file: "parity-fixtures/empty.md", required: true },
+                Fixture { name: "HTML input to HTML", file: "parity-fixtures/input.html", from: "html", required: true },
+                Fixture { name: "HTML inline content to HTML", file: "parity-fixtures/inline-input.html", from: "html", required: true },
+                Fixture { name: "HTML inline content to plain", file: "parity-fixtures/inline-input.html", from: "html", to: "plain", required: true },
+                Fixture { name: "CSV with quoted fields to HTML", file: "parity-fixtures/cells.csv", from: "csv", required: true },
+                Fixture { name: "TSV to HTML", file: "parity-fixtures/cells.tsv", from: "tsv", required: true },
+                Fixture { name: "Markdown to LaTeX", file: "parity-fixtures/blocks.md", to: "latex", required: true },
+                Fixture { name: "Markdown to Typst", file: "parity-fixtures/blocks.md", to: "typst", required: true, args: ["--syntax-highlighting=none"] },
+                Fixture { name: "Markdown to RTF", file: "parity-fixtures/blocks.md", to: "rtf", required: true },
+                Fixture { name: "Markdown to man", file: "parity-fixtures/blocks.md", to: "man", required: true },
+                Fixture { name: "LaTeX input to HTML", file: "parity-fixtures/input.tex", from: "latex", required: true },
+                Fixture { name: "LaTeX top-level chapter division", file: "parity-fixtures/sections.md", to: "latex", required: true, args: ["--top-level-division=chapter"] },
+                Fixture { name: "Markdown to reStructuredText", file: "parity-fixtures/blocks.md", to: "rst", required: true },
+                Fixture { name: "Markdown to Org", file: "parity-fixtures/blocks.md", to: "org", required: true },
+                Fixture { name: "CommonMark input to HTML", file: "parity-fixtures/dialects.md", from: "commonmark", required: true },
+                Fixture { name: "GFM input to HTML", file: "parity-fixtures/dialects.md", from: "gfm", required: true },
+                Fixture { name: "CommonMark X input to HTML", file: "parity-fixtures/dialects.md", from: "commonmark_x", required: true },
+                Fixture { name: "Markdown to CommonMark", file: "parity-fixtures/blocks.md", to: "commonmark", required: true },
+                Fixture { name: "Markdown to GFM", file: "parity-fixtures/blocks.md", to: "gfm", required: true },
+                Fixture { name: "Markdown to CommonMark X", file: "parity-fixtures/blocks.md", to: "commonmark_x", required: true },
+                Fixture { name: "JSON syntax highlighting", file: "parity-fixtures/highlight-json.md", args: ["--syntax-highlighting=default"], required: true },
+                Fixture { name: "Shell syntax highlighting", file: "parity-fixtures/highlight-shell.md", args: ["--syntax-highlighting=default"], required: true },
+                Fixture { name: "reStructuredText input to HTML", file: "parity-fixtures/input.rst", from: "rst", required: true },
+                Fixture { name: "Jupyter notebook to HTML", file: "parity-fixtures/notebook.ipynb", from: "ipynb", required: true },
+                Fixture { name: "Jupyter notebook to plain text", file: "parity-fixtures/notebook.ipynb", from: "ipynb", to: "plain", required: true },
+                Fixture { name: "Jupyter notebook with all outputs", file: "parity-fixtures/notebook.ipynb", from: "ipynb", required: true, args: ["--ipynb-output=all"] },
+                Fixture { name: "Jupyter notebook with hidden outputs", file: "parity-fixtures/notebook.ipynb", from: "ipynb", required: true, args: ["--ipynb-output=none"] },
+                Fixture { name: "Jupyter notebook JSON round trip", file: "parity-fixtures/notebook.ipynb", from: "ipynb", to: "ipynb", required: true },
+                Fixture { name: "Jupyter notebook JSON round trip without outputs", file: "parity-fixtures/notebook.ipynb", from: "ipynb", to: "ipynb", required: true, args: ["--ipynb-output=none"] },
+                Fixture { name: "Org input to HTML", file: "parity-fixtures/org-input.org", from: "org", required: true },
+                Fixture { name: "Markdown footnotes to Org", file: "parity-fixtures/org-footnotes.md", to: "org", required: true },
+                Fixture { name: "File-scoped heading anchors", file: "parity-fixtures/scope-first.md", more_files: ["parity-fixtures/scope-second.md"],
+                    required: true, args: ["--file-scope"] },
+                Fixture { name: "Section IDs, numbering, and TOC", file: "parity-fixtures/sections.md", required: true, args: [
+                    "--number-sections", "--toc", "--id-prefix=X-", "--template=parity-fixtures/section-template.html",
+                ] },
+                Fixture { name: "HTML section containers", file: "parity-fixtures/sections.md", required: true, args: ["--number-sections", "--section-divs"] },
+                Fixture { name: "Markdown block attributes", file: "parity-fixtures/attributes.md", required: true },
+                Fixture { name: "Smart Markdown punctuation", file: "parity-fixtures/smart.md", required: true },
+                Fixture { name: "Disable smart Markdown punctuation", file: "parity-fixtures/smart.md", from: "markdown-smart", required: true },
+                Fixture { name: "Automatic prose wrapping", file: "parity-fixtures/wrap.md", required: true, args: ["--columns=24", "--wrap=auto"] },
+                Fixture { name: "Preserved soft line breaks", file: "parity-fixtures/wrap.md", required: true, args: ["--wrap=preserve"] },
+                Fixture { name: "Defaults file and template", file: "parity-fixtures/metadata.md", required: true, args: ["--defaults=parity-fixtures/defaults.yaml"] },
+                Fixture { name: "Footnotes", file: "parity-fixtures/footnote.md", required: true },
+                Fixture { name: "Raw HTML and Markdown autolinks", file: "parity-fixtures/raw.md", required: true },
+                Fixture { name: "Raw HTML comments suppressed outside code", file: "parity-fixtures/raw.md", required: true, args: ["--strip-comments"] },
+                Fixture { name: "Raw HTML to plain text", file: "parity-fixtures/raw.md", to: "plain", required: true },
+                Fixture { name: "Table and figure captions", file: "parity-fixtures/captions.md", required: true },
+                Fixture { name: "Caption positions in LaTeX", file: "parity-fixtures/captions.md", to: "latex", required: true, args: ["--figure-caption-position=above", "--table-caption-position=below"] },
+                Fixture { name: "Markdown footnote round trip", file: "parity-fixtures/footnote.md", to: "markdown", required: true },
+                Fixture { name: "Author-date citations and bibliography", file: "parity-fixtures/citations.md", required: true, args: ["--citeproc", "--bibliography=parity-fixtures/citations.bib"] },
+                Fixture { name: "Native numeric CSL style", file: "parity-fixtures/citations.md", required: true, args: ["--citeproc", "--csl=parity-fixtures/numeric.csl", "--bibliography=parity-fixtures/citations.bib"] },
+                Fixture { name: "BibTeX to CSL JSON", file: "parity-fixtures/citations.bib", from: "bibtex", to: "csljson", required: true },
+                Fixture { name: "BibTeX to BibLaTeX", file: "parity-fixtures/citations.bib", from: "bibtex", to: "biblatex", required: true },
+                Fixture { name: "Markdown reference links by document", file: "parity-fixtures/reference-output.md", to: "markdown", required: true, args: ["--reference-links"] },
+                Fixture { name: "Markdown reference links by block", file: "parity-fixtures/reference-output.md", to: "markdown", required: true, args: ["--reference-links", "--reference-location=block"] },
+                Fixture { name: "Reference links", file: "parity-fixtures/references.md", required: true },
+                Fixture { name: "YAML metadata", file: "parity-fixtures/metadata.md", required: true },
+                Fixture { name: "Named and numeric HTML entities", file: "parity-fixtures/entities.md", required: true },
+                Fixture { name: "MathML scripts, radicals, matrices", file: "parity-fixtures/math.md", required: true, args: ["--math-method=mathml"] },
+                Fixture { name: "Multiline MathML and TeX fallback", file: "parity-fixtures/math-multiline.md", required: true, args: ["--math-method=mathml"] },
+            ]
+            let failures: u64 = 0
+            let gaps: u64 = 0
+            let matched: u64 = 0
+            for fixture in fixtures {
+                if compare_fixture(fixture, target, oracle)? { matched = matched + 1 }
+                else if fixture.required { failures = failures + 1 }
+                else { gaps = gaps + 1 }
+            }
+            for format in ["docx", "epub", "odt"] {
+                if archive_readable(format, target, oracle)? { matched = matched + 1 }
+                else { failures = failures + 1 }
+            }
+            std.sys.Stdio.write_out("\n$matched matched, $gaps known-gap fixtures differed, $failures required fixtures failed\n")?
+            if failures == 0 { 0 } else { 1 }
+        } catch {
+            std.sys.IoError { path, kind } => {
+                std.sys.Stdio.eprintln("parity audit: $path: $kind")
+                2
+            },
+            std.sys.Nonzero { output } => {
+                std.sys.Stdio.eprintln("parity audit: child failed ${output.status}: ${output.stderr}")
+                2
+            },
+        }
+    }
+}

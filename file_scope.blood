@@ -1,0 +1,73 @@
+namespace blutdoc
+
+fn file_scope_prefix(path: str) -> str {
+    if path == "-" { return "" }
+    let parts: Vec<str> = []
+    for part in path.replace("\\", "/").split("/") {
+        if !part.is_empty() && part != "." { parts.push(part.clone()) }
+    }
+    if parts.is_empty() { "" } else { "${std.text.join(parts, "__")}__" }
+}
+
+fn scoped_url(url: str, current: str, paths: Vec<str>) -> str {
+    let hash = url.find("#") ?? url.len()
+    if hash == url.len() { return url.clone() }
+    let target = url[0..hash].clone()
+    let id = url[hash + 1..url.len()].clone()
+    if target.is_empty() { return "#${file_scope_prefix(current)}$id" }
+    if paths.contains(target) { return "#${file_scope_prefix(target)}$id" }
+    url.clone()
+}
+
+fn scope_inline(text: str, current: str, paths: Vec<str>) -> str {
+    if !text.contains("#") || !text.contains("](") { return text.clone() }
+    let out = ""
+    let i: u64 = 0
+    let start: u64 = 0
+    while i < text.len() {
+        let byte = text.byte(i)
+        if byte == 92 && i + 1 < text.len() {
+            i = i + 2
+        } else if byte == 96 {
+            let count = fence_length(text[i..text.len()], 96)
+            let close = code_span_end(text, i + count, count)
+            i = if close == text.len() { i + count } else { close + count }
+        } else if byte == 91 {
+            if link_target(text, i) is .Some(target) {
+                let href = scoped_url(target.url, current, paths)
+                if href != target.url {
+                    out.push(text[start..i])
+                    out.push("[${target.label}]${html_link_destination(href, target.title)}")
+                    start = target.end
+                }
+                i = target.end
+            } else { i = i + 1 }
+        } else { i = i + 1 }
+    }
+    out.push(text[start..text.len()])
+    out
+}
+
+fn apply_file_scope(mut blocks: Vec<Block>, current: str, paths: Vec<str>) {
+    let ids: Set<str> = Set.new()
+    assign_heading_ids(mut blocks, mut ids)
+    rewrite_scoped_blocks(mut blocks, current, paths, file_scope_prefix(current))
+}
+
+fn rewrite_scoped_blocks(mut blocks: Vec<Block>, current: str, paths: Vec<str>, prefix: str) {
+    for block in mut blocks {
+        if (block.kind == .Heading || block.kind == .Figure || block.kind == .Table) && !block.identifier.is_empty() {
+            block.identifier = "$prefix${block.identifier}"
+            block.explicit_id = true
+        }
+        if block.kind != .Code && block.kind != .RawHtml {
+            for line in mut block.lines { line = scope_inline(line, current, paths) }
+        }
+        for row in mut block.rows {
+            for cell in mut row { cell = scope_inline(cell, current, paths) }
+        }
+        block.caption = scope_inline(block.caption, current, paths)
+        rewrite_scoped_blocks(mut block.children, current, paths, prefix)
+        for item in mut block.items { rewrite_scoped_blocks(mut item, current, paths, prefix) }
+    }
+}

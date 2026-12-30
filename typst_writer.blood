@@ -1,0 +1,333 @@
+namespace blutdoc
+
+fn typst_string(text: str) -> str {
+    let escaped = text.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t")
+    "\"$escaped\""
+}
+
+fn typst_escape(text: str) -> str {
+    text.replace("\\", "\\\\").replace("#", "\\#").replace("$$", "\\$$")
+        .replace("@", "\\@").replace("[", "\\[").replace("]", "\\]")
+        .replace("<", "\\<").replace(">", "\\>").replace("_", "\\_")
+        .replace("*", "\\*").replace("~", "\\~").replace("`", "\\`")
+        .replace("//", "/\\/").replace(" ", "~").replace("–", "--").replace("—", "---").replace("’", "'")
+}
+
+fn typst_image(target: LinkTarget) -> str {
+    let url = typst_string(html_entities(target.url))
+    let alt = inline_text(target.label, false, 0)
+    if alt.is_empty() { "image($url)" } else { "image($url, alt: ${typst_string(alt)})" }
+}
+
+fn typst_label(text: str) -> str {
+    let valid = !text.is_empty()
+    for i in 0..text.len() {
+        let byte = text.byte(i)
+        if !((byte >= 48 && byte <= 57) || (byte >= 65 && byte <= 90) ||
+            (byte >= 97 && byte <= 122) || byte >= 128 || byte == 45 || byte == 46 ||
+            byte == 58 || byte == 95) {
+            valid = false
+            break
+        }
+    }
+    if valid { "<$text>" } else { "label(${typst_string(text)})" }
+}
+
+fn typst_link(target: LinkTarget, body: str) -> str {
+    let url = html_entities(target.url)
+    if url.starts_with("#") && url.len() > 1 {
+        let local = typst_label(url[1..url.len()].clone())
+        "#link($local)[$body]"
+    } else {
+        "#link(${typst_string(url)})[$body]"
+    }
+}
+
+fn typst_inline(text: str, markdown: bool, depth: u64, notes: NoteState) -> str {
+    if !markdown || depth >= 32 { return typst_escape(text) }
+    let out = ""
+    let cursor: u64 = 0
+    let literal: u64 = 0
+    while cursor < text.len() {
+        let byte = text.byte(cursor)
+        let next = if cursor + 1 < text.len() { text.byte(cursor + 1) } else { 0 }
+        let rendered = ""
+        let end = cursor
+        if byte == 10 {
+            end = cursor + 1
+            rendered = " "
+        } else if byte == 32 || byte == 92 {
+            let count = if byte == 32 { fence_length(text[cursor..text.len()], 32) } else { 1 }
+            if cursor + count < text.len() && text.byte(cursor + count) == 10 {
+                end = cursor + count + 1
+                rendered = if byte == 92 || count > 1 { " \\ " } else { " " }
+            } else if byte == 92 && ((next >= 33 && next <= 47) || (next >= 58 && next <= 64) ||
+                (next >= 91 && next <= 96) || (next >= 123 && next <= 126)) {
+                end = cursor + 2
+                rendered = typst_escape(text[cursor + 1..end].clone())
+            }
+            if end == cursor {
+                cursor = cursor + count
+                continue
+            }
+        } else if byte == 38 {
+            if entity_at(text, cursor) is .Some((value, after)) {
+                rendered = typst_escape(value)
+                end = after
+            }
+        } else if byte == 91 && next == 94 && !notes.definitions.is_empty() {
+            let close = note_label_end(text, cursor + 2)
+            if close > cursor + 2 && close < text.len() {
+                let key = text[cursor + 2..close]
+                if notes.definitions.contains(key) {
+                    let content = ""
+                    let ids: Set<str> = Set.new()
+                    typst_blocks(read_document(notes.definitions.get(key) ?? "", true), true, false, true, NoteState {}, mut ids, mut content)
+                    rendered = "#footnote[${content.trim_end()}]"
+                    end = close + 1
+                }
+            }
+        } else if byte == 91 || (byte == 33 && next == 91) {
+            let image = byte == 33
+            let opening = if image { cursor + 1 } else { cursor }
+            if link_target(text, opening) is .Some(target) {
+                end = target.end
+                rendered = if image { "#box(${typst_image(target)})" } else {
+                    typst_link(target, typst_inline(target.label, true, depth + 1, notes))
+                }
+            }
+        } else if byte == 60 {
+            let close = text.find_from(">", cursor + 1) ?? text.len()
+            if close < text.len() {
+                let address = text[cursor + 1..close]
+                if (address.starts_with("https://") || address.starts_with("http://")) && !address.contains(" ") {
+                    rendered = "#link(${typst_string(address.clone())})"
+                    end = close + 1
+                }
+            }
+        } else if byte == 94 || byte == 126 {
+            if inline_decoration(text, cursor) is .Some(span) {
+                let body = typst_inline(span.content, true, depth + 1, notes)
+                let command = match span.kind {
+                    .Strike => "strike",
+                    .Super => "super",
+                    .Sub => "sub",
+                }
+                rendered = "#$command[$body]"
+                end = span.end
+            }
+        } else if byte == 46 && cursor + 2 < text.len() && next == 46 && text.byte(cursor + 2) == 46 {
+            rendered = "…"
+            end = cursor + 3
+        } else if byte == 42 || byte == 95 || byte == 96 {
+            let count = fence_length(text[cursor..text.len()], byte)
+            let start = cursor + count
+            if byte == 96 || (count <= 3 && (byte != 95 || cursor == 0 || !json_word_byte(text.byte(cursor - 1)))) {
+                let marker = text[cursor..start]
+                let close = if byte == 96 { code_span_end(text, start, count) } else { text.find_from(marker, start) ?? text.len() }
+                if close > start && close < text.len() {
+                    let value = text[start..close].clone()
+                    if byte == 96 {
+                        let code = value.trim().replace("\n", " ")
+                        rendered = if code.is_empty() || code.contains("`") { "#raw(${typst_string(code)})" } else { "`$code`" }
+                        end = close + count
+                    } else if value.byte(0) != 32 && value.byte(value.len() - 1) != 32 &&
+                        (byte != 95 || close + count >= text.len() || !json_word_byte(text.byte(close + count))) {
+                        let body = typst_inline(value, true, depth + 1, notes)
+                        rendered = match count {
+                            3 => "#strong[#emph[$body]]",
+                            2 => "#strong[$body]",
+                            _ => "#emph[$body]",
+                        }
+                        end = close + count
+                    }
+                }
+            }
+            if end == cursor {
+                cursor = start
+                continue
+            }
+        }
+        if end > cursor {
+            out.push(typst_escape(text[literal..cursor].clone()))
+            out.push(rendered)
+            cursor = end
+            literal = end
+        } else {
+            cursor = cursor + 1
+            while cursor < text.len() && !text.is_char_boundary(cursor) { cursor = cursor + 1 }
+        }
+    }
+    out.push(typst_escape(text[literal..text.len()].clone()))
+    out
+}
+
+fn typst_figure(target: LinkTarget, caption: str, mut out: str) {
+    out.push("#figure(${typst_image(target)},\n  caption: [\n")
+    for line in caption.lines() {
+        if line.is_empty() { out.push("\n") }
+        else { out.push("    $line\n") }
+    }
+    out.push("  ]\n)\n")
+}
+
+fn typst_table(block: Block, markdown: bool, notes: NoteState, mut out: str) {
+    let columns = block.align.len()
+    out.push("#figure(\n  align(center)[#table(\n    columns: $columns,\n    align: (")
+    for align in block.align {
+        let name = match align {
+            .Default => "auto",
+            .Left => "left",
+            .Center => "center",
+            .Right => "right",
+        }
+        out.push("$name,")
+    }
+    out.push("),\n")
+    for row_index in 0..block.rows.len() {
+        if row_index == 0 && !block.table_header { continue }
+        let header = row_index == 0 && block.table_header
+        let row = block.rows[row_index]
+        out.push(if header { "    table.header(" } else { "    " })
+        for i in 0..columns {
+            if i > 0 { out.push(" ") }
+            let cell = if i < row.len() { typst_inline(row[i], markdown, 0, notes) } else { "" }
+            out.push("[$cell],")
+        }
+        out.push(if header { "),\n    table.hline(),\n" } else { "\n" })
+    }
+    out.push("  )]\n  , kind: table\n  )\n")
+}
+
+fn typst_identifier(base: str, mut ids: Set<str>) -> str {
+    let id = base.clone()
+    let suffix: u64 = 1
+    while ids.contains(id) {
+        id = "$base-$suffix"
+        suffix = suffix + 1
+    }
+    let output = typst_label(id)
+    let _ = ids.insert(move id)
+    if output.starts_with("<") { move output } else { "#$output" }
+}
+
+fn typst_blocks(blocks: Vec<Block>, markdown: bool, tight: bool, highlight: bool, notes: NoteState, mut ids: Set<str>, mut out: str) {
+    let previous: Option<BlockKind> = .None
+    for block in blocks {
+        if previous.is_some() && previous != .Some(.Heading) &&
+            !(tight && (block.kind == .BulletList || block.kind == .OrderedList)) { out.push("\n") }
+        let text = std.text.join(block.lines, if markdown { "\n" } else { " " })
+        match block.kind {
+            .RawHtml => { typst_blocks(block.children, markdown, tight, highlight, notes, mut ids, mut out) },
+            .Paragraph => {
+                let figure = false
+                if markdown && !block.html_origin && text.starts_with("![") {
+                    if link_target(text, 1) is .Some(target) {
+                        if target.end == text.len() && !target.label.is_empty() {
+                            typst_figure(target, typst_inline(target.label, true, 0, notes), mut out)
+                            figure = true
+                        }
+                    }
+                }
+                if !figure {
+                    let body = typst_inline(text, markdown, 0, notes)
+                    if body.starts_with("+ ") || body.starts_with("- ") || body.starts_with("= ") ||
+                        (body.len() > 0 && body.byte(0) >= 48 && body.byte(0) <= 57 && list_marker(body) > 0) {
+                        out.push("\\")
+                    }
+                    out.push("$body\n")
+                }
+            },
+            .Heading => {
+                let body = typst_inline(text, markdown, 0, notes)
+                let base = if !block.identifier.is_empty() { block.identifier.clone() }
+                    else { heading_id(if markdown { inline_text(text, false, 0) } else { text.clone() }) }
+                for _ in 0..block.level { out.push("=") }
+                out.push(" $body\n")
+                out.push("${typst_identifier(base, mut ids)}\n")
+            },
+            .Code => {
+                let code = std.text.join(block.lines, "\n")
+                let language = if !highlight { "" } else if block.classes.is_empty() { block.info.split(" ")[0].clone() } else { block.classes[0].clone() }
+                let fence = "```"
+                for line in block.lines {
+                    let count = fence_length(line.trim(), 96)
+                    while count >= fence.len() { fence.push("`") }
+                }
+                out.push("$fence$language\n$code\n$fence\n")
+            },
+            .Quote => {
+                out.push("#quote(block: true)[\n")
+                typst_blocks(block.children, markdown, false, highlight, notes, mut ids, mut out)
+                out.push("]\n")
+            },
+            .BulletList | .OrderedList => {
+                let ordered = block.kind == .OrderedList
+                let numbering = if block.info == "OneParen" { "1)" } else { "1." }
+                let scoped = ordered && (block.level != 1 || numbering != "1.")
+                if scoped { out.push("#block[\n#set enum(numbering: \"$numbering\", start: ${block.level})\n") }
+                let first = true
+                for item in block.items {
+                    if !first && block.loose { out.push("\n") }
+                    first = false
+                    let content = ""
+                    typst_blocks(item, markdown, !block.loose, highlight, notes, mut ids, mut content)
+                    out.push(if ordered { "+ " } else { "- " })
+                    let first_line = true
+                    for line in content.lines() {
+                        if !first_line && !line.is_empty() { out.push("  ") }
+                        first_line = false
+                        out.push("$line\n")
+                    }
+                    if content.is_empty() { out.push("\n") }
+                }
+                if scoped { out.push("]\n") }
+            },
+            .Table => typst_table(block, markdown, notes, mut out),
+            .Figure => {
+                if link_target(text, 1) is .Some(target) {
+                    let caption = ""
+                    typst_blocks(block.children, markdown, false, highlight, notes, mut ids, mut caption)
+                    typst_figure(target, caption, mut out)
+                    if !block.identifier.is_empty() { out.push("${typst_identifier(block.identifier, mut ids)}\n") }
+                }
+            },
+            .Rule => out.push("#divider()\n"),
+        }
+        previous = .Some(block.kind)
+    }
+}
+
+fn write_typst_config(blocks: Vec<Block>, markdown: bool, standalone: bool, metadata: Map<str, str>, notes: NoteState, highlight: bool) -> str {
+    let out = ""
+    let ids: Set<str> = Set.new()
+    if standalone {
+        out.push("#set page(paper: \"us-letter\", numbering: \"1\")\n")
+        out.push("#set par(justify: true)\n")
+        out.push("#let divider() = align(center, line(length: 50%))\n\n")
+        let title = metadata.get("title") ?? ""
+        let author = metadata.get("author") ?? ""
+        let subtitle = metadata.get("subtitle") ?? ""
+        let date = metadata.get("date") ?? ""
+        if !title.is_empty() { out.push("#set document(title: ${typst_string(inline_text(title, false, 0))})\n") }
+        if !author.is_empty() { out.push("#set document(author: ${typst_string(inline_text(author, false, 0))})\n") }
+        if !title.is_empty() || !author.is_empty() || !subtitle.is_empty() || !date.is_empty() {
+            out.push("#align(center)[\n")
+            if !title.is_empty() { out.push("  #text(size: 1.5em, weight: \"bold\")[${typst_inline(title, markdown, 0, notes)}]\n\n") }
+            if !subtitle.is_empty() { out.push("  ${typst_inline(subtitle, markdown, 0, notes)}\n\n") }
+            if !author.is_empty() { out.push("  ${typst_inline(author, markdown, 0, notes)}\n\n") }
+            if !date.is_empty() { out.push("  ${typst_inline(date, markdown, 0, notes)}\n") }
+            out.push("]\n\n")
+        }
+    }
+    typst_blocks(blocks, markdown, false, highlight, notes, mut ids, mut out)
+    out
+}
+
+fn write_typst_document(blocks: Vec<Block>, markdown: bool, standalone: bool, metadata: Map<str, str>, notes: NoteState) -> str {
+    write_typst_config(blocks, markdown, standalone, metadata, notes, true)
+}
+
+fn write_typst(blocks: Vec<Block>, markdown: bool, standalone: bool, metadata: Map<str, str>) -> str {
+    write_typst_document(blocks, markdown, standalone, metadata, NoteState {})
+}

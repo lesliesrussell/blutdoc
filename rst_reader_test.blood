@@ -1,0 +1,69 @@
+namespace blutdoc
+
+test "RST document preserves headings, lists, definitions and literal code" {
+    let source = "A title\n=======\n\nA *word*, **bold**, ``code``, `link <https://example.org>`_, and named_.\n\n.. _named: https://example.net\n\n.. _my-id:\n\nSection\n-------\n\n- One\n- Two\n\n  More.\n\n  - Inner\n\nA lead::\n\n   print(42)\n\n.. code-block:: python\n\n   x = 1\n\n   y = 2\n\n----\n\nEnding.\n"
+    let metadata: Map<str, str> = Map.new()
+    let blocks = read_rst(source, mut metadata)
+    let expected = "<h1 id=\"a-title\">A title</h1>\n<p>A <em>word</em>, <strong>bold</strong>, <code>code</code>, <a href=\"https://example.org\">link</a>, and <a href=\"https://example.net\">named</a>.</p>\n<h2 id=\"my-id\">Section</h2>\n<ul>\n<li><p>One</p></li>\n<li><p>Two</p>\n<p>More.</p>\n<ul>\n<li>Inner</li>\n</ul></li>\n</ul>\n<p>A lead:</p>\n<pre><code>print(42)</code></pre>\n<pre class=\"python\"><code>x = 1\n\ny = 2</code></pre>\n<hr />\n<p>Ending.</p>\n"
+    assert write_document(blocks, .Html, true) == expected
+}
+
+test "RST images, captions, substitutions and quotes stay distinct" {
+    let source = "A |img|.\n\n.. |img| image:: picture.png\n    :alt: Picture\n\n.. image:: test.png\n   :alt: Sample\n\n.. figure:: test.png\n   :alt: Other\n\n   A caption.\n\n    A fresh paragraph.\n\nEnding.\n"
+    let metadata: Map<str, str> = Map.new()
+    let blocks = read_rst(source, mut metadata)
+    let html = write_document(blocks, .Html, true)
+    assert html.contains("<p>A <img src=\"picture.png\" alt=\"Picture\" />.</p>")
+    assert html.contains("<p><img src=\"test.png\" alt=\"Sample\" /></p>")
+    assert html.contains("<figure>\n<img src=\"test.png\" alt=\"Other\" />\n<figcaption>")
+    assert html.contains("A caption.")
+}
+
+test "RST heading styles assign their hierarchy by first occurrence" {
+    let source = "=========\nTitle\n=========\n\nSubtitle\n---------\n\nSection\n=======\n\nBack\n----\n"
+    let metadata: Map<str, str> = Map.new()
+    let blocks = read_rst(source, mut metadata)
+    assert blocks[0].level == 1
+    assert blocks[1].level == 2
+    assert blocks[2].level == 3
+    assert blocks[3].level == 2
+}
+
+test "RST simple tables preserve columns and optional headers" {
+    let source = "=====  =====\nName   Count\n=====  =====\nSea        2\nLand       3\n=====  =====\n\n=====  =====\na      b\n=====  =====\n"
+    let metadata: Map<str, str> = Map.new()
+    let blocks = read_rst(source, mut metadata)
+    assert blocks.len() == 2
+    assert blocks[0].table_header
+    assert blocks[0].rows[2][1] == "3"
+    assert !blocks[1].table_header
+    assert blocks[1].rows[1][0] == "a"
+}
+
+test "RST roles and bare links preserve semantic inline markup" {
+    let source = "See https://example.org, and user@example.com.\n\nH\\ :sub:`2`\\ O, :sup:`x`, and :literal:`hello`.\n"
+    let metadata: Map<str, str> = Map.new()
+    let blocks = read_rst(source, mut metadata)
+    assert write_document(blocks, .Html, true) == "<p>See <a href=\"https://example.org\">https://example.org</a>, and <a href=\"mailto:user@example.com\">user@example.com</a>.</p>\n<p>H<sub>2</sub>O, <sup>x</sup>, and <code>hello</code>.</p>\n"
+}
+
+test "RST containers, admonitions and standalone titles" {
+    let source = "Title\n=====\n\nSubtitle\n--------\n\n.. note::\n\n   A note.\n\n.. container:: special\n\n   Content with **bold**.\n"
+    let metadata: Map<str, str> = Map.new()
+    let blocks = read_rst_standalone(source, true, mut metadata)
+    assert (metadata.get("title") ?? "") == "Title"
+    assert (metadata.get("subtitle") ?? "") == "Subtitle"
+    let html = write_document(blocks, .Html, true)
+    assert html == "<div class=\"note\">\n<div class=\"title\">\n<p>Note</p>\n</div>\n<p>A note.</p>\n</div>\n<div class=\"container special\">\n<p>Content with <strong>bold</strong>.</p>\n</div>\n"
+}
+
+test "RST grid tables and table directives retain their structure" {
+    let source = ".. table:: Example\n\n   +------+-------+\n   | Name | Count |\n   +======+=======+\n   | Sea  | 2     |\n   +------+-------+\n"
+    let metadata: Map<str, str> = Map.new()
+    let blocks = read_rst(source, mut metadata)
+    assert blocks.len() == 1
+    assert blocks[0].kind == .Table
+    assert blocks[0].caption == "Example"
+    assert blocks[0].table_header
+    assert blocks[0].rows[1][1] == "2"
+}

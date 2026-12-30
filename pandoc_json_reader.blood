@@ -1,0 +1,295 @@
+namespace blutdoc
+
+fn pandoc_inline_source(cursor: std.json.Cursor) -> str fails { std.json.Bad, UsageError } {
+    let items = cursor
+    let out = ""
+    while items.next_elem()? is .Some(node) {
+        let tag = node.field("t")?.as_str()?
+        match tag {
+            "Str" => out.push(html_literal(node.field("c")?.as_str()?)),
+            "Space" => out.push(" "),
+            "SoftBreak" => out.push("\n"),
+            "LineBreak" => out.push("\\\n"),
+            "Emph" | "Strong" => {
+                let content = pandoc_inline_source(node.field("c")?)?
+                let marker = if tag == "Emph" {
+                    if content.contains("*") { "_" } else { "*" }
+                } else {
+                    if content.contains("*") { "__" } else { "**" }
+                }
+                out.push(html_marked(content, marker))
+            },
+            "Code" => {
+                let code = node.field("c")?.index(1)?.as_str()?
+                out.push(html_code_span(HtmlNode { text: code }))
+            },
+            "Link" | "Image" => {
+                let content = node.field("c")?
+                let label = pandoc_inline_source(content.index(1)?)?
+                let target = content.index(2)?
+                let url = target.index(0)?.as_str()?
+                let title = target.index(1)?.as_str()?
+                if tag == "Image" { out.push("!") }
+                out.push("[$label]${html_link_destination(url, title)}")
+            },
+            "Span" => out.push(pandoc_inline_source(node.field("c")?.index(1)?)?),
+            _ => fail UsageError { message: "unsupported Pandoc inline '$tag'" },
+        }
+    }
+    out
+}
+
+fn pandoc_block_attrs(cursor: std.json.Cursor) -> BlockAttributes fails { std.json.Bad } {
+    let attrs = BlockAttributes { identifier: cursor.index(0)?.as_str()? }
+    let classes = cursor.index(1)?
+    while classes.next_elem()? is .Some(class) { attrs.classes.push(class.as_str()?) }
+    let attributes = cursor.index(2)?
+    while attributes.next_elem()? is .Some(pair) {
+        attrs.values.push(Attribute { key: pair.index(0)?.as_str()?, value: pair.index(1)?.as_str()? })
+    }
+    attrs
+}
+
+fn pandoc_list(cursor: std.json.Cursor, ordered: bool) -> Block fails { std.json.Bad, UsageError } {
+    let block = Block { kind: if ordered { BlockKind.OrderedList } else { BlockKind.BulletList } }
+    let items = if ordered { cursor.index(1)? } else { cursor }
+    if ordered {
+        let info = cursor.index(0)?
+        block.level = info.index(0)?.as_u64()?
+        let style = info.index(1)?.field("t")?.as_str()?
+        let delimiter = info.index(2)?.field("t")?.as_str()?
+        if style != "Decimal" && style != "DefaultStyle" {
+            fail UsageError { message: "unsupported Pandoc list style '$style'" }
+        }
+        if delimiter != "Period" && delimiter != "OneParen" && delimiter != "DefaultDelim" {
+            fail UsageError { message: "unsupported Pandoc list delimiter '$delimiter'" }
+        }
+        block.info = delimiter.clone()
+    }
+    while items.next_elem()? is .Some(item) {
+        let blocks = pandoc_blocks(item)?
+        for child in blocks {
+            if child.kind == .Paragraph && !child.paragraph_plain { block.loose = true }
+        }
+        block.items.push(move blocks)
+    }
+    block
+}
+
+fn pandoc_table_row(row: std.json.Cursor, columns: u64) -> Vec<str> fails { std.json.Bad, UsageError } {
+    let cells = row.index(1)?
+    let result: Vec<str> = []
+    while cells.next_elem()? is .Some(cell) {
+        if cell.index(2)?.as_u64()? != 1 || cell.index(3)?.as_u64()? != 1 {
+            fail UsageError { message: "Pandoc table row and column spans are unsupported" }
+        }
+        let paragraphs = cell.index(4)?
+        let content = ""
+        if paragraphs.next_elem()? is .Some(paragraph) {
+            let tag = paragraph.field("t")?.as_str()?
+            if tag != "Plain" && tag != "Para" {
+                fail UsageError { message: "unsupported Pandoc table cell block '$tag'" }
+            }
+            content = pandoc_inline_source(paragraph.field("c")?)?
+            if paragraphs.next_elem()?.is_some() {
+                fail UsageError { message: "Pandoc table cells with multiple blocks are unsupported" }
+            }
+        }
+        result.push(move content)
+    }
+    if result.len() != columns {
+        fail UsageError { message: "Pandoc table row does not match its column count" }
+    }
+    result
+}
+
+fn pandoc_table(cursor: std.json.Cursor) -> Block fails { std.json.Bad, UsageError } {
+    let block = Block { kind: .Table, table_header: false }
+    set_block_attributes(mut block, pandoc_block_attrs(cursor.index(0)?)?)
+    let columns = cursor.index(2)?
+    while columns.next_elem()? is .Some(column) {
+        let alignment = column.index(0)?.field("t")?.as_str()?
+        block.align.push(match alignment {
+            "AlignLeft" => Alignment.Left,
+            "AlignCenter" => Alignment.Center,
+            "AlignRight" => Alignment.Right,
+            "AlignDefault" => Alignment.Default,
+            _ => fail UsageError { message: "unsupported Pandoc table alignment '$alignment'" },
+        })
+    }
+    let head = cursor.index(3)?.index(1)?
+    if head.next_elem()? is .Some(row) {
+        block.rows.push(pandoc_table_row(row, block.align.len())?)
+        block.table_header = true
+        if head.next_elem()?.is_some() {
+            fail UsageError { message: "Pandoc tables with multiple header rows are unsupported" }
+        }
+    }
+    if !block.table_header { block.rows.push([]) }
+    let bodies = cursor.index(4)?
+    while bodies.next_elem()? is .Some(body) {
+        if body.index(1)?.as_u64()? != 0 {
+            fail UsageError { message: "Pandoc table row headers are unsupported" }
+        }
+        let intermediate = body.index(2)?
+        if intermediate.next_elem()?.is_some() {
+            fail UsageError { message: "Pandoc table intermediate header rows are unsupported" }
+        }
+        let rows = body.index(3)?
+        while rows.next_elem()? is .Some(row) {
+            block.rows.push(pandoc_table_row(row, block.align.len())?)
+        }
+    }
+    let footer = cursor.index(5)?.index(1)?
+    if footer.next_elem()?.is_some() {
+        fail UsageError { message: "Pandoc table footer rows are unsupported" }
+    }
+    let caption = cursor.index(1)?.index(1)?
+    if caption.next_elem()? is .Some(part) {
+        let style = part.field("t")?.as_str()?
+        if style != "Plain" && style != "Para" {
+            fail UsageError { message: "Pandoc table captions currently require one inline paragraph" }
+        }
+        block.caption = pandoc_inline_source(part.field("c")?)?
+        if caption.next_elem()?.is_some() {
+            fail UsageError { message: "Pandoc table captions currently require one inline paragraph" }
+        }
+    }
+    block
+}
+
+fn pandoc_figure(content: std.json.Cursor) -> Block fails { std.json.Bad, UsageError } {
+    let attrs = pandoc_block_attrs(content.index(0)?)?
+    let caption = pandoc_blocks(content.index(1)?.index(1)?)?
+    let loose = false
+    for child in caption {
+        if child.kind == .Paragraph && !child.paragraph_plain { loose = true }
+    }
+    let body = content.index(2)?
+    let .Some(paragraph) = body.next_elem()? else {
+        fail UsageError { message: "Pandoc figure has no image" }
+    }
+    let tag = paragraph.field("t")?.as_str()?
+    if tag != "Plain" && tag != "Para" {
+        fail UsageError { message: "only single-image Pandoc figures are supported" }
+    }
+    let image = pandoc_inline_source(paragraph.field("c")?)?
+    if !image.starts_with("![") || body.next_elem()?.is_some() {
+        fail UsageError { message: "only single-image Pandoc figures are supported" }
+    }
+    let .Some(target) = link_target(image, 1) else {
+        fail UsageError { message: "Pandoc figure has an unsupported image destination" }
+    }
+    if target.end != image.len() {
+        fail UsageError { message: "only single-image Pandoc figures are supported" }
+    }
+    let block = Block { kind: .Figure, lines: [image], children: caption, loose, html_origin: true }
+    set_block_attributes(mut block, attrs)
+    move block
+}
+
+fn pandoc_blocks(cursor: std.json.Cursor) -> Vec<Block> fails { std.json.Bad, UsageError } {
+    let items = cursor
+    let blocks: Vec<Block> = []
+    while items.next_elem()? is .Some(node) {
+        let tag = node.field("t")?.as_str()?
+        if tag == "Null" { continue }
+        if tag == "HorizontalRule" {
+            blocks.push(Block { kind: .Rule })
+            continue
+        }
+        let content = node.field("c")?
+        let block = match tag {
+            "Plain" | "Para" => Block {
+                kind: .Paragraph,
+                lines: [pandoc_inline_source(content)?],
+                paragraph_plain: tag == "Plain",
+                html_origin: true,
+            },
+            "Header" => {
+                let level = content.index(0)?.as_u64()?
+                if level == 0 || level > 6 {
+                    fail UsageError { message: "Pandoc heading level must be 1 through 6" }
+                }
+                let block = Block { kind: .Heading, level, lines: [pandoc_inline_source(content.index(2)?)?] }
+                set_block_attributes(mut block, pandoc_block_attrs(content.index(1)?)?)
+                move block
+            },
+            "CodeBlock" => {
+                let code = content.index(1)?.as_str()?
+                let block = Block { kind: .Code, lines: code.split("\n") }
+                set_block_attributes(mut block, pandoc_block_attrs(content.index(0)?)?)
+                move block
+            },
+            "RawBlock" => {
+                let format = content.index(0)?.as_str()?
+                if format != "html" { fail UsageError { message: "unsupported Pandoc raw block format '$format'" } }
+                let text = content.index(1)?.as_str()?
+                Block { kind: .RawHtml, lines: text.lines() }
+            },
+            "Div" => {
+                let block = Block { kind: .RawHtml, lines: ["</div>"], children: pandoc_blocks(content.index(1)?)? }
+                set_block_attributes(mut block, pandoc_block_attrs(content.index(0)?)?)
+                let id = if block.identifier.is_empty() { "" } else { " id=\"${html_escape(block.identifier)}\"" }
+                block.info = "<div$id${html_block_attributes(block, "")}>"
+                move block
+            },
+            "BlockQuote" => Block { kind: .Quote, children: pandoc_blocks(content)? },
+            "BulletList" | "OrderedList" => pandoc_list(content, tag == "OrderedList")?,
+            "Table" => pandoc_table(content)?,
+            "Figure" => pandoc_figure(content)?,
+            _ => fail UsageError { message: "unsupported Pandoc block '$tag'" },
+        }
+        blocks.push(move block)
+    }
+    blocks
+}
+
+fn pandoc_meta_source(node: std.json.Cursor) -> str fails { std.json.Bad, UsageError } {
+    let tag = node.field("t")?.as_str()?
+    let content = node.field("c")?
+    match tag {
+        "MetaString" => content.as_str()?,
+        "MetaBool" => if content.as_bool()? { "true" } else { "false" },
+        "MetaInlines" => pandoc_inline_source(content)?,
+        "MetaBlocks" => write_document(pandoc_blocks(content)?, .Markdown, true).trim(),
+        "MetaList" => {
+            let fields = content
+            let values: Vec<str> = []
+            while fields.next_elem()? is .Some(value) {
+                values.push(pandoc_meta_source(value)?)
+            }
+            std.text.join(values, ", ")
+        },
+        _ => fail UsageError { message: "unsupported Pandoc metadata '$tag'" },
+    }
+}
+
+fn read_pandoc_json(source: str, mut metadata: Map<str, str>) -> Vec<Block> fails { UsageError } {
+    try {
+        let input = std.json.Cursor.new(std.bytes.of_str(source))
+        let .Some(document) = input.next_doc()? else {
+            fail UsageError { message: "empty Pandoc JSON document" }
+        }
+        let version = document.field("pandoc-api-version")?
+        if version.index(0)?.as_u64()? != 1 || version.index(1)?.as_u64()? != 23 {
+            fail UsageError { message: "Pandoc JSON API version 1.23 is required" }
+        }
+        let meta = document.field("meta")?
+        let parsed: Map<str, str> = Map.new()
+        while meta.next_field()? is .Some(field) {
+            parsed.insert(field.key_str()?, pandoc_meta_source(field.value)?)
+        }
+        let blocks = pandoc_blocks(document.field("blocks")?)?
+        if input.next_doc()?.is_some() {
+            fail UsageError { message: "Pandoc JSON input must contain one document" }
+        }
+        for key in parsed.keys_view() {
+            metadata.insert(key.clone(), parsed.get(key) ?? "")
+        }
+        move blocks
+    } catch {
+        std.json.Bad { at, expected, .. } => fail UsageError { message: "invalid Pandoc JSON at byte $at (expected $expected)" },
+        _ => ?,
+    }
+}

@@ -1,0 +1,86 @@
+namespace blutdoc
+
+@derive(Copy, Eq)
+enum FieldState { Start, Text, Quoted, Closed }
+
+fn delimited_cell(value: str) -> str {
+    let result = ""
+    for scalar in value.chars() {
+        if scalar == 10 { result.push("\\\n"); continue }
+        if scalar == 92 || scalar == 96 || scalar == 42 || scalar == 95 || scalar == 91 ||
+            scalar == 93 || scalar == 38 || scalar == 33 || scalar == 126 || scalar == 124 {
+            result.push("\\")
+        }
+        std.text.push_char(mut result, scalar)
+    }
+    result
+}
+
+fn read_delimited(source: str, delimiter: u8, quoted: bool) -> Vec<Block> fails { UsageError } {
+    let rows: Vec<Vec<str>> = []
+    let row: Vec<str> = []
+    let field = ""
+    let state = FieldState.Start
+    let i: u64 = 0
+    let line: u64 = 1
+    let column: u64 = 1
+    while i < source.len() {
+        let byte = source.byte(i)
+        if state == .Quoted {
+            if byte == 34 {
+                if i + 1 < source.len() && source.byte(i + 1) == 34 {
+                    field.push("\"")
+                    i = i + 2
+                    column = column + 2
+                    continue
+                }
+                state = .Closed
+                i = i + 1
+                column = column + 1
+                continue
+            }
+        } else if byte == delimiter || byte == 10 {
+            row.push(delimited_cell(field))
+            field = ""
+            state = .Start
+            i = i + 1
+            if byte == 10 {
+                if row.len() > 1 || !row[0].is_empty() { rows.push(row.clone()) }
+                row.clear()
+                line = line + 1
+                column = 1
+            } else { column = column + 1 }
+            continue
+        } else if state == .Start && quoted && byte == 34 {
+            state = .Quoted
+            i = i + 1
+            column = column + 1
+            continue
+        } else if state == .Closed {
+            if byte != 32 && byte != 9 {
+                fail UsageError { message: "unexpected character after closing quote at line $line, column $column" }
+            }
+            i = i + 1
+            column = column + 1
+            continue
+        } else {
+            state = .Text
+        }
+        let end = i + 1
+        while end < source.len() && !source.is_char_boundary(end) { end = end + 1 }
+        field.push(source[i..end])
+        i = end
+        if byte == 10 {
+            line = line + 1
+            column = 1
+        } else { column = column + 1 }
+    }
+    if state == .Quoted { fail UsageError { message: "unterminated CSV quote at line $line" } }
+    if !row.is_empty() || state != .Start {
+        row.push(delimited_cell(field))
+        rows.push(move row)
+    }
+    if rows.is_empty() { return [] }
+    let align = Vec.filled(rows[0].len(), Alignment.Default)
+    [Block { kind: .Table, rows, align }]
+}

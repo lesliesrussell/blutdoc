@@ -1,0 +1,45 @@
+namespace blutdoc
+
+test "RTF writes UTF-16 code units with single-character fallbacks" {
+    let source = "Café π 🚀 {\\} —"
+    let expected = "Caf\\u233 ? \\u960 ? \\u-10179 ?\\u-8576 ? \\{\\\\\\} \\u8212-"
+    assert rtf_escape(source) == expected
+}
+
+test "RTF writes fragment headings, rich inline styles, and links" {
+    let source = "# Field notes\n\nA *brief* report with **important** findings, `literal text`, and a [reference](https://example.org).\n"
+    let expected = "{\\pard \\ql \\f0 \\fs24 \\sa180 \\li0 \\fi0 \\outlinelevel0 \\b \\fs34 Field notes\\par}\n{\\pard \\ql \\f0 \\fs24 \\sa180 \\li0 \\fi0 A {\\i brief} report with {\\b important} findings, {\\f1 \\fs24 literal text}, and a {\\field{\\*\\fldinst{HYPERLINK \"https://example.org\"}}{\\fldrslt{\\ul\nreference\n}}}\n.\\par}\n"
+    assert write_rtf(read_document(source, true), true, false, Map.new()) == expected
+}
+
+test "standalone RTF registers list styles and reserves a font for code" {
+    let source = "3. One\n   - Nested\n4. Two\n\n~~~text\nprint checked content\n~~~"
+    let metadata: Map<str, str> = Map.new()
+    metadata.insert("title", "A document")
+    let result = write_rtf(read_document(source, true), true, true, metadata)
+    assert result.starts_with("{\\rtf1\\ansi\\deff0\\uc1{\\fonttbl")
+    assert result.contains("{\\*\\listtable{\\list\\listtemplateid1")
+    assert result.contains("{\\leveltext\\'02\\'00.;}{\\levelnumbers\\'01;}")
+    assert result.contains("\\listoverridecount0\\ls2")
+    assert result.contains("\\f1 \\fs24 print checked content\\par}")
+    assert result.ends_with("}\n")
+}
+
+test "RTF writes aligned rows and visible image placeholders without fetching" {
+    let source = "| A | B |\n| :- | -: |\n| left | right |\n\n![A fox](fox.png)"
+    let result = write_rtf(read_document(source, true), true, false, Map.new())
+    assert result.contains("\\clbrdrb\\brdrs\\cellx4320\\clbrdrb\\brdrs\\cellx8640")
+    assert result.contains("{\\pard\\intbl \\qr \\f0 \\fs24 \\sa0 \\li0 \\fi0 right\\par}")
+    assert result.contains("{\\cf1 [image: fox.png]\\cf0}")
+    assert result.contains("A fox\\par}")
+}
+
+test "RTF embeds a local PNG as native picture data" {
+    let encoded = "89504e470d0a1a0a0000000d4948445200000001000000010804000000b51c0c020000000b4944415478da63fcff1f0003030200efa3478b0000000049454e44ae426082"
+    let bytes = std.text.from_hex(encoded) ?? []
+    let media: Map<str, DocxMedia> = Map.new()
+    media.insert("picture.png", DocxMedia { id: 1, extension: "png", mime: "image/png", width: 12700, height: 12700, bytes })
+    let result = write_rtf_media(read_document("![Example](picture.png)", true), true, false, Map.new(), NoteState {}, move media)
+    assert result.contains("{\\pict\\pngblip\\picw1\\pich1\\picwgoal20\\pichgoal20 $encoded}")
+    assert result.contains("Example\\par}")
+}

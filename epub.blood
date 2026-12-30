@@ -1,0 +1,283 @@
+namespace blutdoc
+
+struct EpubImage {
+    name: str,
+}
+
+fn epub_image_type(path: str) -> Option<(str, str)> {
+    let lower = path.lower()
+    if lower.ends_with(".png") { .Some(("png", "image/png")) }
+    else if lower.ends_with(".jpg") || lower.ends_with(".jpeg") { .Some(("jpg", "image/jpeg")) }
+    else if lower.ends_with(".gif") { .Some(("gif", "image/gif")) }
+    else if lower.ends_with(".svg") { .Some(("svg", "image/svg+xml")) }
+    else { .None }
+}
+
+fn document_resource(path: str, options: Options) -> str needs { std.sys.Fs } fails { UsageError, std.sys.IoError } {
+    let searched: Vec<str> = []
+    if !options.resource_path.is_empty() {
+        for base in options.resource_path.split(":") { searched.push(std.path.join(base, path)) }
+    } else {
+        searched.push(path.clone())
+        if !options.inputs.is_empty() && options.inputs[0] != "-" {
+            let directory = std.path.parent(options.inputs[0]) ?? "."
+            searched.push(std.path.join(directory, path))
+        }
+    }
+    for candidate in searched {
+        if std.sys.Fs.exists(candidate)? { return candidate.clone() }
+    }
+    fail UsageError { message: "resource '$path' could not be found" }
+}
+
+fn epub_image_bytes(url: str, options: Options) -> (str, str, Vec<u8>)
+    needs { std.sys.Fs } fails { UsageError, std.sys.IoError } {
+    if url.starts_with("data:") {
+        let split = url.find(";base64,") ?? url.len()
+        if split >= url.len() { fail UsageError { message: "EPUB image data URI must use base64" } }
+        let mime = url[5..split].clone()
+        let extension = match mime {
+            "image/png" => "png",
+            "image/jpeg" => "jpg",
+            "image/gif" => "gif",
+            "image/svg+xml" => "svg",
+            _ => fail UsageError { message: "unsupported EPUB image type '$mime'" },
+        }
+        let payload = std.bytes.of_str(url[split + 8..url.len()])
+        let bytes = try { std.enc.base64_decode_vec(payload, .Standard)? } catch {
+            _ => fail UsageError { message: "invalid base64 EPUB image" },
+        }
+        return (extension, mime, bytes)
+    }
+    let local = url.replace("%20", " ").replace("&amp;", "&")
+    let .Some((extension, mime)) = epub_image_type(local) else {
+        fail UsageError { message: "unsupported EPUB image type '$local'" }
+    }
+    let path = document_resource(local, options)?
+    (extension, mime, std.sys.Fs.read(path)?)
+}
+
+fn epub_embed_images(html: str, options: Options, base: str, mut files: Vec<ZipEntry>, mut manifest: str, mut images: Map<str, EpubImage>) -> str
+    needs { std.sys.Fs } fails { UsageError, std.sys.IoError } {
+    let rewritten = ""
+    let cursor: u64 = 0
+    let marker = "<img src=\""
+    while cursor < html.len() {
+        let start = html.find_from(marker, cursor) ?? html.len()
+        if start == html.len() {
+            rewritten.push(html[cursor..start])
+            break
+        }
+        let url_start = start + marker.len()
+        let end = html.find_from("\"", url_start) ?? html.len()
+        let url = html[url_start..end].clone()
+        let image: EpubImage = if images.lookup(url) is .Some(existing) { existing.clone() }
+        else {
+            let (extension, mime, bytes) = epub_image_bytes(url, options)?
+            let index = images.len() + 1
+            let name = "image-$index.$extension"
+            files.push(ZipEntry { name: "$base$name", bytes })
+            manifest.push("<item id=\"image-$index\" href=\"$name\" media-type=\"$mime\" />\n")
+            let image = EpubImage { name }
+            images.insert(url.clone(), image.clone())
+            move image
+        }
+        rewritten.push(html[cursor..url_start])
+        rewritten.push(image.name)
+        cursor = end
+    }
+    rewritten
+}
+
+fn epub_xhtml(title: str, language: str, body: str, extra_head: str) -> str {
+    "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<html xmlns=\"http://www.w3.org/1999/xhtml\" xmlns:epub=\"http://www.idpf.org/2007/ops\" xml:lang=\"$language\" lang=\"$language\">\n<head><meta charset=\"utf-8\" /><title>$title</title>$extra_head</head>\n<body>\n$body</body>\n</html>\n"
+}
+
+fn epub_chapters(blocks: Vec<Block>, level: u64) -> Vec<Vec<Block>> {
+    let chapters: Vec<Vec<Block>> = []
+    let chapter: Vec<Block> = []
+    for block in blocks {
+        if !chapter.is_empty() && block.kind == .Heading && block.level <= level {
+            chapters.push(move chapter)
+            chapter = []
+        }
+        chapter.push(block.clone())
+    }
+    if !chapter.is_empty() || chapters.is_empty() { chapters.push(move chapter) }
+    chapters
+}
+
+fn chapter_name(index: u64, count: u64) -> str {
+    if count == 1 { "chapter.xhtml" } else { "chapter-${index + 1}.xhtml" }
+}
+
+fn epub_heading_targets(blocks: Vec<Block>, file: str, mut targets: Map<str, str>) {
+    for block in blocks {
+        if block.kind == .Heading && !block.identifier.is_empty() {
+            let id = html_escape(block.identifier)
+            if !targets.contains(id) { targets.insert(move id, file.clone()) }
+        }
+        epub_heading_targets(block.children, file, mut targets)
+        for item in block.items { epub_heading_targets(item, file, mut targets) }
+    }
+}
+
+fn epub_link_chapters(html: str, current: str, targets: Map<str, str>) -> str {
+    let output = ""
+    let cursor: u64 = 0
+    let marker = " href=\"#"
+    while cursor < html.len() {
+        let start = html.find_from(marker, cursor) ?? html.len()
+        if start == html.len() { output.push(html[cursor..start]); break }
+        let anchor = start + marker.len()
+        let end = html.find_from("\"", anchor) ?? html.len()
+        let key = html[anchor..end]
+        let destination = targets.get(key) ?? ""
+        output.push(html[cursor..anchor - 1])
+        if destination != current { output.push(destination) }
+        output.push("#")
+        cursor = anchor
+    }
+    output
+}
+
+fn write_epub(blocks: Vec<Block>, markdown: bool, metadata: Map<str, str>, options: Options, mut notes: NoteState) -> Vec<u8>
+    needs { std.sys.Fs } fails { UsageError, std.sys.IoError, std.Malformed } {
+    let subdir = options.epub_subdirectory
+    if subdir.starts_with("/") || subdir.contains("\\") || subdir.contains("..") {
+        fail UsageError { message: "invalid EPUB subdirectory '$subdir'" }
+    }
+    let base = if subdir.is_empty() { "" } else { "$subdir/" }
+    let info = metadata.clone()
+    if !options.epub_metadata.is_empty() {
+        epub_metadata_fields(std.sys.Fs.read_text(options.epub_metadata)?, mut info)
+    }
+    let title = html_escape(info.get("title") ?? "Untitled")
+    let language = html_escape(info.get("lang") ?? "en")
+    let author = info.get("author") ?? ""
+    let creator = if author.is_empty() { "" } else { "<dc:creator>${html_escape(author)}</dc:creator>\n" }
+    let headings = blocks.clone()
+    let ids: Set<str> = Set.new()
+    assign_heading_ids(mut headings, mut ids)
+    let entries_for_nav = section_entries(mut headings, Options { toc: true, toc_depth: options.toc_depth })
+    let chapters = epub_chapters(headings, options.split_level)
+    let targets: Map<str, str> = Map.new()
+    for i in 0..chapters.len() {
+        epub_heading_targets(chapters[i], chapter_name(i, chapters.len()), mut targets)
+    }
+    let path = html_escape(base)
+    let entries: Vec<ZipEntry> = []
+    entries.push(zip_text("mimetype", "application/epub+zip"))
+    entries.push(zip_text("META-INF/container.xml",
+        "<?xml version=\"1.0\"?><container xmlns=\"urn:oasis:names:tc:opendocument:xmlns:container\" version=\"1.0\"><rootfiles><rootfile full-path=\"${path}package.opf\" media-type=\"application/oebps-package+xml\" /></rootfiles></container>"))
+    let assets = ""
+    let head = ""
+    let spine = ""
+    if !options.epub_cover.is_empty() {
+        let .Some((extension, mime)) = epub_image_type(options.epub_cover) else {
+            fail UsageError { message: "unsupported EPUB cover image type" }
+        }
+        let cover_name = "cover.$extension"
+        let cover_bytes = std.sys.Fs.read(document_resource(options.epub_cover, options)?)?
+        entries.push(ZipEntry { name: "$base$cover_name", bytes: cover_bytes })
+        let cover = "<section epub:type=\"cover\"><img src=\"$cover_name\" alt=\"$title\" /></section>\n"
+        entries.push(zip_text("${base}cover.xhtml", epub_xhtml(title, language, cover, "")))
+        assets.push("<item id=\"cover-image\" href=\"$cover_name\" media-type=\"$mime\" properties=\"cover-image\" />\n")
+        assets.push("<item id=\"cover\" href=\"cover.xhtml\" media-type=\"application/xhtml+xml\" />\n")
+        spine.push("<itemref idref=\"cover\" />")
+    }
+    if options.epub_title_page && info.contains("title") {
+        let credit = if author.is_empty() { "" } else { "<p>${html_escape(author)}</p>" }
+        let page = "<section epub:type=\"titlepage\"><h1>$title</h1>$credit</section>\n"
+        entries.push(zip_text("${base}title.xhtml", epub_xhtml(title, language, page, "")))
+        assets.push("<item id=\"title-page\" href=\"title.xhtml\" media-type=\"application/xhtml+xml\" />\n")
+        spine.push("<itemref idref=\"title-page\" />")
+    }
+    if !options.epub_fonts.is_empty() {
+        let css = ""
+        for i in 0..options.epub_fonts.len() {
+            let font = options.epub_fonts[i]
+            let dot = font.split(".")
+            let suffix = dot[dot.len() - 1].lower()
+            let mime = match suffix {
+                "ttf" => "font/ttf",
+                "otf" => "font/otf",
+                "woff" => "font/woff",
+                "woff2" => "font/woff2",
+                _ => fail UsageError { message: "unsupported EPUB font type '$font'" },
+            }
+            let name = "font-$i.$suffix"
+            let bytes = std.sys.Fs.read(document_resource(font, options)?)?
+            entries.push(ZipEntry { name: "$base$name", bytes })
+            assets.push("<item id=\"font-$i\" href=\"$name\" media-type=\"$mime\" />\n")
+            css.push("@font-face{font-family:BookFont$i;src:url('$name')}\n")
+        }
+        css.push("body{font-family:BookFont0,serif}\n")
+        entries.push(zip_text("${base}fonts.css", css))
+        assets.push("<item id=\"fonts\" href=\"fonts.css\" media-type=\"text/css\" />\n")
+        head.push("<link rel=\"stylesheet\" href=\"fonts.css\" />")
+    }
+    let images: Map<str, EpubImage> = Map.new()
+    let checksum: u32 = 0
+    for i in 0..chapters.len() {
+        notes.order.clear()
+        let name = chapter_name(i, chapters.len())
+        let chapter = chapters[i]
+        let raw = write_document_notes(chapter, .Html, markdown, mut notes)
+        let linked = epub_link_chapters(raw, name, targets)
+        let content = epub_embed_images(linked, options, base, mut entries, mut assets, mut images)?
+        checksum = std.hash.crc32_from(checksum, content)
+        let heading = if !chapter.is_empty() && chapter[0].kind == .Heading {
+            html_escape(inline_text(std.text.join(chapter[0].lines, " "), false, 0))
+        } else { title.clone() }
+        assets.push("<item id=\"chapter-$i\" href=\"$name\" media-type=\"application/xhtml+xml\" />\n")
+        spine.push("<itemref idref=\"chapter-$i\" />")
+        entries.push(zip_text("$base$name", epub_xhtml(heading, language, content, head)))
+    }
+    let fingerprint = html_escape(info.get("identifier") ?? "urn:blutdoc:$checksum")
+    let package = "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<package xmlns=\"http://www.idpf.org/2007/opf\" version=\"3.0\" unique-identifier=\"publication-id\">\n<metadata xmlns:dc=\"http://purl.org/dc/elements/1.1/\">\n<dc:identifier id=\"publication-id\">$fingerprint</dc:identifier>\n<dc:title>$title</dc:title>\n<dc:language>$language</dc:language>\n${creator}<meta property=\"dcterms:modified\">1980-01-01T00:00:00Z</meta>\n</metadata>\n<manifest>\n<item id=\"navigation\" href=\"nav.xhtml\" media-type=\"application/xhtml+xml\" properties=\"nav\" />\n$assets</manifest>\n<spine>$spine</spine>\n</package>\n"
+    entries.push(zip_text("${base}package.opf", package))
+    let nav_items = ""
+    if entries_for_nav.is_empty() { nav_items.push("<ol><li><a href=\"${chapter_name(0, chapters.len())}\">$title</a></li></ol>") }
+    else {
+        let raw = ""
+        let i: u64 = 0
+        toc_list(entries_for_nav, mut i, 0, "", mut raw)
+        nav_items.push(epub_link_chapters(raw.replace("<ul>", "<ol>").replace("</ul>", "</ol>"), "", targets))
+    }
+    let nav = "<nav epub:type=\"toc\" id=\"toc\"><h1>Contents</h1>$nav_items</nav>\n"
+    entries.push(zip_text("${base}nav.xhtml", epub_xhtml(title, language, nav, head)))
+    write_zip(entries)?
+}
+
+fn embed_html_images(html: str, options: Options) -> str needs { std.sys.Fs } fails { UsageError, std.sys.IoError } {
+    let output = ""
+    let cached: Map<str, str> = Map.new()
+    let cursor: u64 = 0
+    let marker = "<img src=\""
+    while cursor < html.len() {
+        let start = html.find_from(marker, cursor) ?? html.len()
+        if start == html.len() { output.push(html[cursor..start]); break }
+        let url_start = start + marker.len()
+        let end = html.find_from("\"", url_start) ?? html.len()
+        let url = html[url_start..end].clone()
+        output.push(html[cursor..url_start])
+        if url.starts_with("data:") { output.push(url) }
+        else if cached.get_view(url) is .Some(data) { output.push(data) }
+        else {
+            if url.contains("://") || url.starts_with("//") {
+                fail UsageError { message: "resource embedding currently requires a local file: '$url'" }
+            }
+            let local = url.replace("%20", " ").replace("&amp;", "&")
+            let .Some((_, mime)) = epub_image_type(local) else {
+                fail UsageError { message: "unsupported embedded image type '$local'" }
+            }
+            let bytes = std.sys.Fs.read(document_resource(local, options)?)?
+            let data = "data:$mime;base64,${std.enc.base64_str(bytes, .Standard)}"
+            output.push(data)
+            cached.insert(move url, move data)
+        }
+        cursor = end
+    }
+    output
+}

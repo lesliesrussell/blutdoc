@@ -1,0 +1,108 @@
+namespace blutdoc
+
+struct DocxMedia {
+    id: u64,
+    extension: str,
+    mime: str,
+    width: u64,
+    height: u64,
+    bytes: Vec<u8>,
+}
+
+fn docx_image_dimension(bytes: [u8], start: u64, count: u64) -> u64 {
+    let value: u64 = 0
+    for i in start..start + count { value = value * 256 + bytes[i].to_u64() }
+    value
+}
+
+fn docx_jpeg_dimensions(bytes: [u8]) -> Option<(u64, u64)> {
+    if bytes.len < 4 || bytes[0] != 255 || bytes[1] != 216 { return .None }
+    let i: u64 = 2
+    while i + 3 < bytes.len && bytes[i] == 255 {
+        i = i + 1
+        if bytes[i] == 255 { continue }
+        let marker = bytes[i]
+        if marker == 218 || marker == 217 { break }
+        let length = docx_image_dimension(bytes, i + 1, 2)
+        if length < 2 || i + 1 + length > bytes.len { break }
+        if marker >= 192 && marker <= 207 && marker != 196 && marker != 200 && marker != 204 && length >= 8 {
+            return .Some((docx_image_dimension(bytes, i + 6, 2), docx_image_dimension(bytes, i + 4, 2)))
+        }
+        i = i + 1 + length
+    }
+    .None
+}
+
+fn docx_image_size(bytes: [u8], extension: str) -> Option<(u64, u64)> {
+    if extension == "png" && bytes.len >= 24 && docx_image_dimension(bytes, 0, 8) == 0x89504E470D0A1A0A &&
+        docx_image_dimension(bytes, 12, 4) == 0x49484452 {
+        return .Some((docx_image_dimension(bytes, 16, 4), docx_image_dimension(bytes, 20, 4)))
+    }
+    if extension == "gif" && bytes.len >= 10 && docx_image_dimension(bytes, 0, 3) == 0x474946 {
+        return .Some((bytes[6].to_u64() + 256 * bytes[7].to_u64(), bytes[8].to_u64() + 256 * bytes[9].to_u64()))
+    }
+    if extension == "jpg" { return docx_jpeg_dimensions(bytes) }
+    .None
+}
+
+fn docx_image_emu(pixels_w: u64, pixels_h: u64) -> (u64, u64) {
+    let width = pixels_w * 12700
+    let height = pixels_h * 12700
+    if width > 5_943_600 {
+        height = std.num.max(1, (height.to_f64() * 5_943_600.0 / width.to_f64()).to_u64())
+        width = 5_943_600
+    }
+    if height > 7_315_200 {
+        width = std.num.max(1, (width.to_f64() * 7_315_200.0 / height.to_f64()).to_u64())
+        height = 7_315_200
+    }
+    (width, height)
+}
+
+fn docx_drawing(image: DocxMedia, id: u64, alt: str, title: str, mut out: str) {
+    let width = image.width
+    let height = image.height
+    let name = "image-${image.id}.${image.extension}"
+    out.push("<w:r><w:drawing><wp:inline><wp:extent cx=\"$width\" cy=\"$height\"/><wp:docPr id=\"$id\" name=\"Picture $id\" descr=\"${docx_xml(alt)}\" title=\"${docx_xml(title)}\"/><wp:cNvGraphicFramePr><a:graphicFrameLocks noChangeAspect=\"1\"/></wp:cNvGraphicFramePr>")
+    out.push("<a:graphic><a:graphicData uri=\"http://schemas.openxmlformats.org/drawingml/2006/picture\"><pic:pic><pic:nvPicPr><pic:cNvPr id=\"$id\" name=\"$name\"/><pic:cNvPicPr/></pic:nvPicPr><pic:blipFill><a:blip r:embed=\"image${image.id}\"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill><pic:spPr><a:xfrm><a:off x=\"0\" y=\"0\"/><a:ext cx=\"$width\" cy=\"$height\"/></a:xfrm><a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom></pic:spPr></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r>")
+}
+
+fn docx_media(blocks: Vec<Block>, markdown: bool, options: Options) -> Map<str, DocxMedia>
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let images: Map<str, DocxMedia> = Map.new()
+    if !markdown { return move images }
+    let html = write_document(blocks, .Html, markdown)
+    let marker = "<img src=\""
+    let cursor: u64 = 0
+    while cursor < html.len() {
+        let start = html.find_from(marker, cursor) ?? html.len()
+        if start == html.len() { break }
+        let value = start + marker.len()
+        let end = html.find_from("\"", value) ?? html.len()
+        if end == html.len() { break }
+        cursor = end + 1
+        let url = html_entities(html[value..end])
+        if url.is_empty() || url.contains(":") || url.starts_with("//") || images.contains(url) { continue }
+        let local = url.replace("%20", " ")
+        let .Some((extension, mime)) = epub_image_type(local) else { continue }
+        if extension == "svg" { continue }
+        let path = try { document_resource(local, options)? } catch {
+            UsageError { .. } => "",
+            _ => ?,
+        }
+        if path.is_empty() { continue }
+        let bytes = std.sys.Fs.read(path)?
+        let .Some((pixels_w, pixels_h)) = docx_image_size(bytes, extension) else { continue }
+        if pixels_w == 0 || pixels_h == 0 { continue }
+        let id = images.len() + 1
+        let (width, height) = docx_image_emu(pixels_w, pixels_h)
+        images.insert(url.clone(), DocxMedia { id, extension, mime, width, height, bytes })
+    }
+    images
+}
+
+fn write_docx_with_resources(blocks: Vec<Block>, markdown: bool, metadata: Map<str, str>, options: Options) -> Vec<u8>
+    needs { std.sys.Fs } fails { UsageError, std.sys.IoError } {
+    let images = docx_media(blocks, markdown, options)?
+    write_zip(docx_package_media(blocks, markdown, metadata, move images)?)?
+}

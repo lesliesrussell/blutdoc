@@ -1,0 +1,89 @@
+namespace blutdoc
+
+test "DOCX native round trip restores body styles, links, metadata, and lists" {
+    let meta: Map<str, str> = Map.new()
+    meta.insert("title", "Report & notes")
+    meta.insert("author", "Ada Example")
+    let source = "# Heading\n\nTwo **bold** runs and [a link](https://example.org \"Site\").\n\n3) First\n   - Nested\n4) Next\n\n> Quoted.\n"
+    let archive = write_docx(read_document(source, true), true, meta) ?? []
+    let read_meta: Map<str, str> = Map.new()
+    let blocks = read_docx(archive, mut read_meta) ?? []
+    assert (read_meta.get("title") ?? "") == "Report & notes"
+    assert (read_meta.get("author") ?? "") == "Ada Example"
+    assert blocks.len() == 4
+    let rendered = write_document(blocks, .Html, true)
+    assert rendered.contains("<strong>bold</strong>")
+    assert rendered.contains("<a href=\"https://example.org\" title=\"Site\">a link</a>")
+    assert rendered.contains("<ol start=\"3\" type=\"1\">\n<li>First\n<ul>\n<li>Nested</li>")
+    assert rendered.contains("<blockquote>\n<p>Quoted.</p>\n</blockquote>")
+}
+
+test "DOCX reader preserves code and table formatting" {
+    let source = "~~~\na\tb\n  c\n~~~\n\n| A | B |\n|---|---:|\n| x | y |\n"
+    let metadata: Map<str, str> = Map.new()
+    let archive = write_docx(read_document(source, true), true, metadata) ?? []
+    let blocks = read_docx(archive, mut metadata) ?? []
+    assert blocks.len() == 2
+    let rendered = write_document(blocks, .Html, true)
+    assert rendered.contains("<pre><code>a\tb\n  c</code></pre>")
+    assert rendered.contains("<thead>\n<tr>\n<th>A</th>\n<th style=\"text-align: right;\">B</th>")
+    assert rendered.contains("<td style=\"text-align: right;\">y</td>")
+}
+
+test "DOCX reader follows renamed document parts without resolving external XML entities" {
+    let rels = "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"doc\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"alternate/doc.xml\"/></Relationships>"
+    let valid = "<x:document xmlns:x=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"><x:body><x:p><x:r><x:t>Custom part</x:t></x:r></x:p></x:body></x:document>"
+    let archive = write_zip([zip_text("_rels/.rels", rels), zip_text("alternate/doc.xml", valid)]) ?? []
+    let metadata: Map<str, str> = Map.new()
+    let blocks = read_docx(archive, mut metadata) ?? []
+    assert write_document(blocks, .Plain, true) == "Custom part\n"
+    let invalid = "<!DOCTYPE document SYSTEM \"file:///unavailable\">$valid"
+    let bad_archive = write_zip([zip_text("_rels/.rels", rels), zip_text("alternate/doc.xml", invalid)]) ?? []
+    let rejected = try {
+        let _ = read_docx(bad_archive, mut metadata)?
+        false
+    } catch { _ => true }
+    assert rejected
+}
+
+test "DOCX reader remaps internal links and preserves headerless tables" {
+    let source = "# Heading\n\n[Jump](#heading)."
+    let blocks = read_document(source, true)
+    blocks.push(Block { kind: .Table, table_header: false, rows: [[], ["data"]], align: [Alignment.Default] })
+    let metadata: Map<str, str> = Map.new()
+    let archive = write_docx(blocks, true, metadata) ?? []
+    let decoded = read_docx(archive, mut metadata) ?? []
+    let html = write_document(decoded, .Html, true)
+    assert html.contains("<h1 id=\"heading\">Heading</h1>")
+    assert html.contains("<a href=\"#heading\">Jump</a>")
+    assert html.contains("<table>\n<tbody>\n<tr>\n<td>data</td>")
+    assert !html.contains("<thead>")
+}
+
+test "DOCX extract-media generates safe leaves without replacing existing files" {
+    provide { std.sys.Host } {
+        let scratch = std.r#test.TempDir.with_prefix("blutdoc-docx-extract")?
+        defer std.r#test.TempDir.close_quiet(move scratch)
+        let destination = scratch.path()
+        let protected = std.path.join(destination, "image-1.png")
+        std.sys.write_text(protected, "keep")?
+
+        let png = std.enc.base64_decode_vec("iVBORw0KGgoAAAANSUhEUgAAABAAAAAICAIAAAB/FOjAAAAAE0lEQVR4nGMQCeghCTGMaqCFBgCq3XgBVamtxAAAAABJRU5ErkJggg==", .Standard)?
+        let rels = "<Relationships><Relationship Id=\"same\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/image\" Target=\"../odd name.png\"/></Relationships>"
+        let drawing = "<w:r><w:drawing><wp:docPr descr=\"Alt text\" title=\"Image title\"/><a:blip r:embed=\"same\"/></w:drawing></w:r>"
+        let body = "<w:document xmlns:w=\"urn:word\" xmlns:wp=\"urn:drawing\" xmlns:a=\"urn:graphic\" xmlns:r=\"urn:rel\"><w:body><w:p>$drawing$drawing</w:p></w:body></w:document>"
+        let archive = write_zip([
+            zip_text("word/document.xml", body),
+            zip_text("word/_rels/document.xml.rels", rels),
+            ZipEntry { name: "odd name.png", bytes: png.clone() },
+        ])?
+        let metadata: Map<str, str> = Map.new()
+        let blocks = read_docx_with_media(archive, mut metadata, destination)?
+        let result = write_document(blocks, .Html, true)
+        assert std.sys.Fs.read_text(protected)? == "keep"
+        let extracted = std.path.join(destination, "image-1-1.png")
+        assert std.sys.Fs.read(extracted)? == png
+        assert result.contains("<img src=\"$extracted\" title=\"Image title\" alt=\"Alt text\" />")
+        assert std.sys.Fs.list(destination)?.len() == 2
+    }
+}

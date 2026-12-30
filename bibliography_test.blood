@@ -1,0 +1,79 @@
+namespace blutdoc
+
+test "BibTeX parses macros, balanced field values, and parenthesized entries" {
+    let source = r#"
+% @book{not-an-entry, title = {Ignored}}
+@comment{A comment with @article{nested, title={Ignored}}}
+@string{press = "North" # " Press"}
+@book(key,
+  author = {Doe, Jane and {The Research Group}},
+  title = {A {NASA} Manual},
+  publisher = press,
+  month = jan,
+  year = 2024,
+)
+@article{next, title="A {quoted \"title\"}", year=2025}
+"#
+    let entries = read_bibtex(source)
+    assert entries.len() == 2
+    let book = entries.get("key")?
+    assert book.author == "Doe, Jane and {The Research Group}"
+    assert book.title == "A NASA Manual"
+    assert book.publisher == "North Press"
+    assert book.year == "2024"
+    assert (book.fields.get("month")?) == "January"
+    let names = bib_names(book.author)
+    assert names.len() == 2
+    assert names[0].family == "Doe" && names[0].given == "Jane"
+    assert names[1].literal == "The Research Group"
+}
+
+test "CSL JSON bibliography conversion maps types, names, dates, and journal fields" {
+    let source = r#"@article{smith2020, author={Smith, Jane and John Doe},
+title={A {Useful} Paper}, journal={Example Journal},
+year=2020, month=apr, volume=5, number=1, pages={15--24}, doi={10.1000/123}}"#
+    let entries = read_bibtex(source)
+    let json = write_csl_json(entries)
+    let returned = read_csl_json(json)?
+    let entry = returned.get("smith2020")?
+    assert entry.kind == "article"
+    assert entry.title == "A Useful paper"
+    assert entry.year == "2020"
+    assert entry.author == "Smith, Jane and Doe, John"
+    assert (entry.fields.get("journal")?) == "Example Journal"
+    assert (entry.fields.get("pages")?) == "15-24"
+    assert (entry.fields.get("month")?) == "4"
+    assert (entry.fields.get("doi")?) == "10.1000/123"
+}
+
+test "BibTeX output emits deterministic field ordering and normalized names" {
+    let source = "@book{one, year=2024, title={An Example}, author={Jane Doe}, publisher={Press}}"
+    let expected = "@book{one,\n  author = {Doe, Jane},\n  publisher = {Press},\n  title = {An Example},\n  year = {2024}\n}\n"
+    assert write_bibtex(read_bibtex(source)) == expected
+}
+
+test "bibliography sentence case protects acronyms, branded words, and braced title fragments" {
+    assert bib_cleanup("the XML API and {Protected Name}: GitHub News", true) == "The XML API and Protected Name: GitHub news"
+    assert bib_names("Doe, Jane and\nSmith, Alex").len() == 2
+}
+
+test "BibLaTeX dates and RIS records use the shared bibliography model" {
+    let bib = read_bibtex("@book{a, title={Book}, date={2025-02-01}}")
+    assert (bib.get("a")?).year == "2025"
+    assert write_biblatex(bib).contains("date = {2025-02-01}")
+    let ris = "TY  - JOUR\r\nAU  - Doe, Jane\r\nPY  - 2024\r\nTI  - A Paper\r\nT2  - Journal\r\nSP  - 10\r\nEP  - 15\r\nER  -\r\n"
+    let records = read_ris(ris)
+    let paper = records.get("Doe_2024")?
+    assert paper.title == "A Paper"
+    assert (paper.fields.get("pages")?) == "10-15"
+    assert (paper.fields.get("journal")?) == "Journal"
+}
+
+test "bibliography cross-references inherit metadata without losing the child title" {
+    let source = "@inproceedings{a, title={My Work}, crossref={parent}}\n@proceedings{parent,title={The Proceedings},year=2024,publisher={Press},crossref={a}}"
+    let bibtex = (read_bibtex(source).get("a"))?
+    let latex = (read_biblatex(source).get("a"))?
+    assert bibtex.publisher == "Press" && bibtex.year == "2024" && bibtex.title == "My Work"
+    assert !bibtex.fields.contains("booktitle")
+    assert (latex.fields.get("booktitle")?) == "The proceedings"
+}

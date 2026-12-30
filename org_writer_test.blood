@@ -1,0 +1,29 @@
+namespace blutdoc
+
+test "Org writer preserves headings, inline markup, images, and local links" {
+    let source = "# Title\n\nA *brief* **important** report with `code`, ~~gone~~, H~2~O, x^2^, [item](page.html), and ![Figure](photo.png).\n\n![A caption](photo.png)\n\n# Title"
+    let expected = "* Title\n:PROPERTIES:\n:CUSTOM_ID: title\n:END:\nA /brief/ *important* report with =code=, +gone+, H_{2}O, x^{2}, [[file:page.html][item]], and [[file:photo.png]].\n\n#+caption: A caption\n[[file:photo.png]]\n\n* Title\n:PROPERTIES:\n:CUSTOM_ID: title-1\n:END:\n"
+    let blocks = read_document(source, true)
+    assert write_org(blocks, true, false) == expected
+    assert write_org(blocks, true, true) == expected
+}
+
+test "Org writer emits recursive lists and quotations, code directives, and tables" {
+    let source = "> A quoted paragraph.\n>\n> - nested item\n\n- First\n  - Nested\n- Next\n\n3) Third\n4) Fourth\n\n~~~org\n* line\n  #+TITLE: example\n~~~\n\n-----\n\n| Left | Right |\n|:---|---:|\n| A | **B** |"
+    let expected = "#+begin_quote\nA quoted paragraph.\n\n- nested item\n#+end_quote\n\n- First\n  - Nested\n- Next\n\n3) [@3] Third\n4) Fourth\n\n#+begin_src org\n,* line\n  ,#+TITLE: example\n#+end_src\n\n--------------\n\n| Left | Right |\n|------+-------|\n| A    | *B*   |\n"
+    assert write_org(read_document(source, true), true, false) == expected
+}
+
+test "Org writer preserves explicit heading IDs from HTML" {
+    let blocks = read_html("<h2 id='MyTitle'>Title</h2><p>A<br>B</p>")
+    assert write_org(blocks, true, false) == "** Title\n:PROPERTIES:\n:CUSTOM_ID: MyTitle\n:END:\nA\\\\\nB\n"
+}
+
+test "Org writer emits numbered footnotes and indents subsequent paragraphs" {
+    let source = "# Notes\n\nA[^a] again[^a] and B[^b].\n\n[^a]: First **note** with [link](x).\n\n    Next paragraph.\n\n[^b]: Second note.\n"
+    let expected = "* Notes\n:PROPERTIES:\n:CUSTOM_ID: notes\n:END:\nA[fn:1] again[fn:2] and B[fn:3].\n\n[fn:1] First *note* with [[file:x][link]].\n\n       Next paragraph.\n\n[fn:2] First *note* with [[file:x][link]].\n\n       Next paragraph.\n\n[fn:3] Second note.\n"
+    let notes = NoteState {}
+    let text = extract_notes(source, mut notes)
+    let blocks = read_document(text, true)
+    assert write_org_with_notes(blocks, true, false, mut notes) == expected
+}

@@ -1,0 +1,285 @@
+namespace blutdoc
+
+fn org_destination(url: str) -> str {
+    if url.is_empty() || url.starts_with("/") || url.starts_with("#") ||
+        url.starts_with("./") || url.starts_with("../") || url.contains(":") {
+        return url.clone()
+    }
+    "file:$url"
+}
+
+fn org_inline_nodes(nodes: Vec<HtmlNode>, outer: bool, mut out: str) {
+    let after_break = false
+    for node in nodes {
+        let skip_newline = after_break
+        after_break = node.name == "br"
+        if node.name.is_empty() {
+            let text = if skip_newline && node.text.starts_with("\n") {
+                node.text[1..node.text.len()].clone()
+            } else { node.text.clone() }
+            if outer && (out.is_empty() || out.ends_with("\n")) { out.push(org_line_literal(text)) }
+            else { out.push(text) }
+            continue
+        }
+        let body = ""
+        org_inline_nodes(node.children, false, mut body)
+        match node.name {
+            "em" | "i" => out.push("/$body/"),
+            "strong" | "b" => out.push("*$body*"),
+            "del" | "s" | "strike" => out.push("+$body+"),
+            "sup" => out.push("^{$body}"),
+            "sub" => out.push("_{$body}"),
+            "code" => {
+                let marker = if body.contains("=") && !body.contains("~") { "~" } else { "=" }
+                out.push("$marker$body$marker")
+            },
+            "br" => out.push("\\\\\n"),
+            "a" => {
+                let url = html_attribute(node, "href")
+                if html_attribute(node, "class") == "footnote-ref" && url.starts_with("#fn") {
+                    out.push("[fn:${url[3..url.len()]}]")
+                } else {
+                    let target = org_destination(url)
+                    if !body.is_empty() && body == url { out.push("[[$target]]") }
+                    else { out.push("[[$target][$body]]") }
+                }
+            },
+            "img" => out.push("[[${org_destination(html_attribute(node, "src"))}]]"),
+            _ => out.push(body),
+        }
+    }
+}
+
+fn org_line_literal(text: str) -> str {
+    if text.starts_with("#") || text.starts_with("*") || text.starts_with("|") { "​$text" }
+    else { text.clone() }
+}
+
+fn org_inline(text: str, markdown: bool) -> str {
+    let notes = NoteState {}
+    org_inline_with_notes(text, markdown, mut notes)
+}
+
+fn org_inline_with_notes(text: str, markdown: bool, mut notes: NoteState) -> str {
+    if !markdown { return org_line_literal(text) }
+    let html = inline_render(text, true, 0, mut notes)
+    let i: u64 = 0
+    let open: Vec<str> = []
+    let nodes = html_nodes(html, mut i, mut open)
+    let out = ""
+    org_inline_nodes(nodes, true, mut out)
+    out
+}
+
+fn org_identifier(block: Block, title: str, markdown: bool, mut ids: Set<str>) -> str {
+    let base = if !block.identifier.is_empty() { block.identifier.clone() }
+        else if markdown { heading_id(inline_text(title, false, 0)) } else { heading_id(title) }
+    let id = base.clone()
+    let suffix: u64 = 1
+    while ids.contains(id) {
+        id = "$base-$suffix"
+        suffix = suffix + 1
+    }
+    let _ = ids.insert(id.clone())
+    id
+}
+
+fn org_text_width(text: str) -> u64 {
+    let count: u64 = 0
+    for _ in text.chars() { count = count + 1 }
+    count
+}
+
+fn org_table(block: Block, markdown: bool, mut notes: NoteState, mut out: str) {
+    let columns = block.align.len()
+    if block.rows.is_empty() || columns == 0 { return }
+    let widths: Vec<u64> = Vec.filled(columns, 0)
+    let rows: Vec<Vec<str>> = []
+    let start: u64 = if block.table_header { 0 } else { 1 }
+    for i in start..block.rows.len() {
+        let source = block.rows[i]
+        let row: Vec<str> = []
+        for column in 0..columns {
+            let value = if column < source.len() { org_inline_with_notes(source[column], markdown, mut notes) } else { "" }
+            widths[column] = std.num.max(widths[column], org_text_width(value))
+            row.push(move value)
+        }
+        rows.push(move row)
+    }
+    for i in 0..rows.len() {
+        out.push("|")
+        for column in 0..columns {
+            let cell = rows[i][column]
+            out.push(" $cell")
+            for _ in org_text_width(cell)..widths[column] { out.push(" ") }
+            out.push(" |")
+        }
+        out.push("\n")
+        if i == 0 && block.table_header {
+            out.push("|")
+            for column in 0..columns {
+                if column > 0 { out.push("+") }
+                for _ in 0..widths[column] + 2 { out.push("-") }
+            }
+            out.push("|\n")
+        }
+    }
+}
+
+fn org_code_language(info: str) -> str {
+    let language = info.split(" ")[0].clone()
+    match language {
+        "bash" | "Bash" => "sh",
+        "c++" => "cpp",
+        _ => move language,
+    }
+}
+
+fn org_code_block(block: Block, mut out: str) {
+    let language = org_code_language(block.info)
+    let directive = if language.is_empty() { "example" } else { "src" }
+    if !block.identifier.is_empty() { out.push("#+name: ${block.identifier}\n") }
+    out.push("#+begin_$directive")
+    if !language.is_empty() { out.push(" $language") }
+    out.push("\n")
+    let count = block.lines.len()
+    if count > 0 && block.lines[count - 1].is_empty() { count = count - 1 }
+    for i in 0..count {
+        let line = block.lines[i]
+        let trimmed = line.trim_start()
+        if trimmed.starts_with("*") || trimmed.lower().starts_with("#+") {
+            let offset = line.len() - trimmed.len()
+            out.push(line[0..offset])
+            out.push(",$trimmed\n")
+        } else { out.push("$line\n") }
+    }
+    out.push("#+end_$directive\n")
+}
+
+fn org_list(block: Block, markdown: bool, mut ids: Set<str>, mut notes: NoteState, mut out: str) {
+    let ordered = block.kind == .OrderedList
+    let delimiter = if block.info == "OneParen" { ")" } else { "." }
+    for i in 0..block.items.len() {
+        if i > 0 && block.loose { out.push("\n") }
+        let n = block.level + i
+        let marker = if ordered { "$n$delimiter " } else { "- " }
+        let content = ""
+        org_blocks(block.items[i], markdown, !block.loose, mut ids, mut notes, mut content)
+        out.push(marker)
+        if ordered && i == 0 && block.level != 1 { out.push("[@$n] ") }
+        let first = true
+        for line in content.lines() {
+            if !first && !line.is_empty() {
+                for _ in 0..org_text_width(marker) { out.push(" ") }
+            }
+            first = false
+            out.push("$line\n")
+        }
+        if content.is_empty() { out.push("\n") }
+    }
+}
+
+fn org_figure(image: LinkTarget, caption: str, identifier: str, mut out: str) {
+    if !caption.is_empty() { out.push("#+caption: $caption\n") }
+    if !identifier.is_empty() { out.push("<<$identifier>>\n") }
+    out.push("[[${org_destination(image.url)}]]\n")
+}
+
+fn org_paragraph(block: Block, text: str, markdown: bool, mut notes: NoteState, mut out: str) {
+    if markdown && !block.html_origin && text.starts_with("![") {
+        if link_target(text, 1) is .Some(image) {
+            if image.end == text.len() && !image.label.is_empty() {
+                org_figure(image, org_inline_with_notes(image.label, true, mut notes), block.identifier, mut out)
+                return
+            }
+        }
+    }
+    let body = org_inline_with_notes(text, markdown, mut notes)
+    out.push("$body\n")
+}
+
+fn org_blocks(blocks: Vec<Block>, markdown: bool, tight: bool, mut ids: Set<str>, mut notes: NoteState, mut out: str) {
+    let previous: Option<BlockKind> = .None
+    for block in blocks {
+        if previous.is_some() && !tight &&
+            (previous != .Some(BlockKind.Heading) || block.kind == .Quote) { out.push("\n") }
+        previous = .Some(block.kind)
+        let text = std.text.join(block.lines, if markdown { "\n" } else { " " })
+        match block.kind {
+            .RawHtml => { org_blocks(block.children, markdown, tight, mut ids, mut notes, mut out) },
+            .Heading => {
+                for _ in 0..block.level { out.push("*") }
+                let title = org_inline_with_notes(text, markdown, mut notes)
+                let id = org_identifier(block, text, markdown, mut ids)
+                out.push(" $title\n:PROPERTIES:\n:CUSTOM_ID: $id\n")
+                if !block.classes.is_empty() { out.push(":CLASS: ${std.text.join(block.classes, " ")}\n") }
+                out.push(":END:\n")
+            },
+            .Paragraph => org_paragraph(block, text, markdown, mut notes, mut out),
+            .Rule => out.push("--------------\n"),
+            .Table => org_table(block, markdown, mut notes, mut out),
+            .Code => org_code_block(block, mut out),
+            .BulletList | .OrderedList => org_list(block, markdown, mut ids, mut notes, mut out),
+            .Quote => {
+                out.push("#+begin_quote\n")
+                org_blocks(block.children, markdown, false, mut ids, mut notes, mut out)
+                out.push("#+end_quote\n")
+            },
+            .Figure => {
+                if link_target(text, 1) is .Some(image) {
+                    let caption = ""
+                    org_blocks(block.children, markdown, false, mut ids, mut notes, mut caption)
+                    org_figure(image, caption.trim().replace("\n", " "), block.identifier, mut out)
+                }
+            },
+        }
+    }
+}
+
+fn org_notes(notes: NoteState, mut ids: Set<str>, mut out: str) {
+    for i in 0..notes.order.len() {
+        let n = i + 1
+        let definition = notes.definitions.get(notes.order[i]) ?? ""
+        let blocks = read_document(definition, true)
+        let content = ""
+        let nested = NoteState {}
+        org_blocks(blocks, true, false, mut ids, mut nested, mut content)
+        let prefix = "[fn:$n] "
+        out.push("\n$prefix")
+        let first = true
+        for line in content.lines() {
+            if !first && !line.is_empty() {
+                for _ in 0..prefix.len() { out.push(" ") }
+            }
+            first = false
+            out.push("$line\n")
+        }
+        if content.is_empty() { out.push("\n") }
+    }
+}
+
+fn write_org(blocks: Vec<Block>, markdown: bool, standalone: bool) -> str {
+    let notes = NoteState {}
+    write_org_with_notes(blocks, markdown, standalone, mut notes)
+}
+
+fn write_org_with_notes(blocks: Vec<Block>, markdown: bool, _standalone: bool, mut notes: NoteState) -> str {
+    let out = ""
+    let ids: Set<str> = Set.new()
+    org_blocks(blocks, markdown, false, mut ids, mut notes, mut out)
+    org_notes(notes, mut ids, mut out)
+    out
+}
+
+fn org_metadata_header(metadata: Map<str, str>) -> str {
+    let out = ""
+    let title = metadata.get("title") ?? ""
+    let author = metadata.get("author") ?? ""
+    let date = metadata.get("date") ?? ""
+    if !title.is_empty() {
+        out.push("#+title: ${org_inline(title, true)}\n\n")
+    }
+    if !author.is_empty() { out.push("#+author: ${org_inline(author, true)}\n") }
+    if !date.is_empty() { out.push("#+date: ${org_inline(date, true)}\n\n") }
+    out
+}

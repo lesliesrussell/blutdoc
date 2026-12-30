@@ -1,0 +1,292 @@
+namespace blutdoc
+
+struct OdtReadStyle {
+    parent: str = "",
+    bold: bool = false,
+    italic: bool = false,
+    strike: bool = false,
+    monospace: bool = false,
+    align: Alignment = .Default,
+}
+
+struct OdtReadContext {
+    styles: Map<str, OdtReadStyle> = Map.new(),
+    ordered: Set<str> = Set.new(),
+    media: Map<str, str> = Map.new(),
+}
+
+fn odt_read_styles(nodes: Vec<HtmlNode>, mut context: OdtReadContext) {
+    for node in nodes {
+        if node.name == "style:style" {
+            let name = html_attribute(node, "style:name")
+            let style = OdtReadStyle { parent: html_attribute(node, "style:parent-style-name") }
+            for child in node.children {
+                if child.name == "style:text-properties" {
+                    style.bold = html_attribute(child, "fo:font-weight") == "bold"
+                    style.italic = html_attribute(child, "fo:font-style") == "italic"
+                    style.strike = html_attribute(child, "style:text-line-through-style") == "solid"
+                    let font = html_attribute(child, "style:font-name").lower()
+                    style.monospace = font.contains("mono") || font.contains("courier")
+                } else if child.name == "style:paragraph-properties" {
+                    style.align = match html_attribute(child, "fo:text-align") {
+                        "center" => .Center,
+                        "right" | "end" => .Right,
+                        "left" | "start" => .Left,
+                        _ => .Default,
+                    }
+                }
+            }
+            if !name.is_empty() { context.styles.insert(move name, move style) }
+        } else if node.name == "text:list-style" || node.name == "style:list-style" {
+            for child in node.children {
+                if child.name == "text:list-level-style-number" {
+                    let _ = context.ordered.insert(html_attribute(node, "style:name"))
+                    break
+                }
+            }
+        } else if node.name != "office:body" {
+            odt_read_styles(node.children, mut context)
+        }
+    }
+}
+
+fn odt_read_style(node: HtmlNode, context: OdtReadContext) -> OdtReadStyle {
+    let name = html_attribute(node, "text:style-name")
+    let combined = OdtReadStyle {}
+    for _ in 0..16 {
+        if name.is_empty() { break }
+        let lower = name.lower()
+        combined.bold = combined.bold || lower.contains("strong")
+        combined.italic = combined.italic || lower == "emphasis"
+        combined.monospace = combined.monospace || lower.contains("source_20_text") || lower.contains("verbatim")
+        if lower.contains("quot") { combined.parent = "quote" }
+        if lower.contains("preformatted") || lower == "code" { combined.parent = "code" }
+        let .Some(style) = context.styles.lookup(name) else { break }
+        combined.bold = combined.bold || style.bold
+        combined.italic = combined.italic || style.italic
+        combined.strike = combined.strike || style.strike
+        combined.monospace = combined.monospace || style.monospace
+        if combined.align == .Default { combined.align = style.align }
+        if style.parent == name { break }
+        name = style.parent.clone()
+    }
+    combined
+}
+
+fn odt_repeat(node: HtmlNode, name: str) -> u64 {
+    let value = std.num.parse_u64(html_attribute(node, name)) ?? 1
+    std.num.clamp(value, 1, 1024)
+}
+
+fn odt_inline_nodes(nodes: Vec<HtmlNode>, context: OdtReadContext, literal: bool, mut output: str) {
+    for node in nodes {
+        match node.name {
+            "" => output.push(if literal { node.text.clone() } else { html_literal(node.text) }),
+            "text:s" => {
+                for _ in 0..odt_repeat(node, "text:c") { output.push(" ") }
+            },
+            "text:tab" => output.push("\t"),
+            "text:line-break" => output.push(if literal { "\n" } else { "\\\n" }),
+            "text:span" => {
+                let style = odt_read_style(node, context)
+                let body = ""
+                odt_inline_nodes(node.children, context, literal || style.monospace, mut body)
+                if literal || body.trim().is_empty() { output.push(body); continue }
+                if style.monospace { body = html_code_span(HtmlNode { text: body.clone() }) }
+                if style.italic { body = html_marked(body, "*") }
+                if style.bold { body = html_marked(body, "**") }
+                if style.strike { body = html_marked(body, "~~") }
+                output.push(body)
+            },
+            "text:a" => {
+                let label = ""
+                odt_inline_nodes(node.children, context, literal, mut label)
+                let target = html_attribute(node, "xlink:href")
+                if target.is_empty() || literal { output.push(label) }
+                else { output.push("[$label]${html_link_destination(target, "")}") }
+            },
+            "draw:frame" => {
+                let alt = ""
+                let title = ""
+                let image = ""
+                for child in node.children {
+                    if child.name == "svg:desc" { html_text_content(child, mut alt) }
+                    else if child.name == "svg:title" { html_text_content(child, mut title) }
+                    else if child.name == "draw:image" {
+                        image = html_attribute(child, "xlink:href")
+                    }
+                }
+                if alt.is_empty() { alt = title.clone() }
+                let file = context.media.get(image) ?? ""
+                if literal { output.push(alt) }
+                else if !file.is_empty() { output.push("![${html_literal(alt)}]${html_link_destination(file, title)}") }
+                else { output.push(html_literal(alt)) }
+            },
+            "text:bookmark-start" | "text:bookmark-end" | "text:bookmark" | "office:annotation" => (),
+            _ => odt_inline_nodes(node.children, context, literal, mut output),
+        }
+    }
+}
+
+fn odt_read_list(node: HtmlNode, context: OdtReadContext, parent_style: str) -> Block {
+    let name = node.attributes.get("text:style-name") ?? parent_style.clone()
+    let ordered = context.ordered.contains(name) || name.lower().starts_with("numbering")
+    let block = Block {
+        kind: if ordered { .OrderedList } else { .BulletList },
+        level: std.num.parse_u64(html_attribute(node, "text:start-value")) ?? 1,
+        info: if ordered { "Period" } else { "" },
+        html_origin: true,
+    }
+    for child in node.children {
+        if child.name != "text:list-item" { continue }
+        if block.items.is_empty() {
+            block.level = std.num.parse_u64(html_attribute(child, "text:start-value")) ?? block.level
+        }
+        let item = odt_read_blocks(child.children, context, name)
+        let paragraphs: u64 = 0
+        for content in item { if content.kind == .Paragraph { paragraphs = paragraphs + 1 } }
+        if paragraphs > 1 { block.loose = true }
+        block.items.push(move item)
+    }
+    block
+}
+
+fn odt_read_table_rows(nodes: Vec<HtmlNode>, context: OdtReadContext, header: bool, mut block: Block) {
+    for node in nodes {
+        if node.name == "table:table-header-rows" {
+            odt_read_table_rows(node.children, context, true, mut block)
+            continue
+        }
+        if node.name != "table:table-row" { continue }
+        let row: Vec<str> = []
+        for cell in node.children {
+            if cell.name != "table:table-cell" && cell.name != "table:covered-table-cell" { continue }
+            let text = ""
+            let align = Alignment.Default
+            for paragraph in cell.children {
+                if paragraph.name != "text:p" && paragraph.name != "text:h" { continue }
+                if !text.is_empty() { text.push("\n") }
+                odt_inline_nodes(paragraph.children, context, false, mut text)
+                align = odt_read_style(paragraph, context).align
+            }
+            for _ in 0..odt_repeat(cell, "table:number-columns-repeated") {
+                if row.len() >= 1024 { break }
+                if block.align.len() == row.len() { block.align.push(align) }
+                row.push(text.trim())
+            }
+        }
+        if row.is_empty() { continue }
+        if block.rows.is_empty() && header { block.table_header = true }
+        for _ in 0..odt_repeat(node, "table:number-rows-repeated") {
+            if block.rows.len() >= 10000 { break }
+            block.rows.push(row.clone())
+        }
+    }
+}
+
+fn odt_read_blocks(nodes: Vec<HtmlNode>, context: OdtReadContext, list_style: str) -> Vec<Block> {
+    let blocks: Vec<Block> = []
+    for node in nodes {
+        match node.name {
+            "text:h" | "text:p" => {
+                let style = odt_read_style(node, context)
+                let content = ""
+                odt_inline_nodes(node.children, context, style.parent == "code", mut content)
+                if node.name == "text:h" {
+                    let level = std.num.parse_u64(html_attribute(node, "text:outline-level")) ?? 1
+                    let name = ""
+                    for child in node.children {
+                        if child.name == "text:bookmark-start" { name = html_attribute(child, "text:name"); break }
+                    }
+                    blocks.push(Block { kind: .Heading, lines: [content.trim()], level: std.num.clamp(level, 1, 6),
+                        identifier: name.clone(), explicit_id: !name.is_empty(), html_origin: true })
+                } else if style.parent == "code" {
+                    let previous = blocks.len()
+                    if previous > 0 && blocks[previous - 1].kind == .Code {
+                        for line in content.split("\n") { blocks[previous - 1].lines.push(line.clone()) }
+                    } else { blocks.push(Block { kind: .Code, lines: content.split("\n") }) }
+                } else if !content.trim().is_empty() {
+                    let para = Block { kind: .Paragraph, lines: [content.trim()], html_origin: true }
+                    let previous = blocks.len()
+                    if style.parent != "quote" { blocks.push(move para) }
+                    else if previous > 0 && blocks[previous - 1].kind == .Quote {
+                        blocks[previous - 1].children.push(move para)
+                    } else { blocks.push(Block { kind: .Quote, children: [move para] }) }
+                }
+            },
+            "text:list" => blocks.push(odt_read_list(node, context, list_style)),
+            "table:table" => {
+                let table = Block { kind: .Table, table_header: false, html_origin: true }
+                odt_read_table_rows(node.children, context, false, mut table)
+                if !table.rows.is_empty() {
+                    if !table.table_header {
+                        let rows: Vec<Vec<str>> = [[]]
+                        for row in table.rows { rows.push(row.clone()) }
+                        table.rows = move rows
+                    }
+                    blocks.push(move table)
+                }
+            },
+            "text:section" => {
+                let children = odt_read_blocks(node.children, context, list_style)
+                for block in move children { blocks.push(move block) }
+            },
+            _ => (),
+        }
+    }
+    blocks
+}
+
+fn odt_xml_roots(source: str) -> Vec<HtmlNode> {
+    let i: u64 = 0
+    let open: Vec<str> = []
+    html_nodes(source, mut i, mut open)
+}
+
+fn read_odt(archive: [u8], mut metadata: Map<str, str>) -> Vec<Block> fails { UsageError } {
+    let content = read_zip_text(archive, "content.xml")?
+    let roots = odt_xml_roots(content)
+    let context = OdtReadContext {}
+    odt_decode_document(archive, roots, mut context, mut metadata)?
+}
+
+fn odt_decode_document(archive: [u8], roots: Vec<HtmlNode>, mut context: OdtReadContext, mut metadata: Map<str, str>) -> Vec<Block> fails { UsageError } {
+    if (read_zip_member(archive, "styles.xml")?).is_some() {
+        odt_read_styles(odt_xml_roots(read_zip_text(archive, "styles.xml")?), mut context)
+    }
+    odt_read_styles(roots, mut context)
+    if (read_zip_member(archive, "meta.xml")?).is_some() {
+        let source = read_zip_text(archive, "meta.xml")?
+        epub_metadata_fields(source, mut metadata)
+        let authors = epub_xml_nodes(source, "meta:initial-creator")
+        if !authors.is_empty() && !metadata.contains("author") {
+            let author = ""
+            html_text_content(authors[0], mut author)
+            metadata.insert("author", move author)
+        }
+    }
+    let body: Vec<HtmlNode> = []
+    epub_collect(roots, "office:text", mut body)
+    if body.is_empty() { fail UsageError { message: "ODT document body is missing" } }
+    odt_read_blocks(body[0].children, context, "")
+}
+
+
+fn read_odt_with_media(archive: [u8], mut metadata: Map<str, str>, directory: str) -> Vec<Block>
+    needs { std.sys.Fs } fails { UsageError, std.sys.IoError } {
+    let roots = odt_xml_roots(read_zip_text(archive, "content.xml")?)
+    let context = OdtReadContext {}
+    let images: Vec<HtmlNode> = []
+    epub_collect(roots, "draw:image", mut images)
+    for image in images {
+        let source = html_attribute(image, "xlink:href")
+        if source.is_empty() || source.starts_with("/") || source.contains("://") || context.media.contains(source) { continue }
+        let path = std.path.normalize(source.replace("%20", " "))
+        let .Some((extension, _)) = epub_image_type(path) else { continue }
+        let .Some(bytes) = read_zip_member(archive, path)? else { continue }
+        std.sys.Fs.make_dir_all(directory)?
+        let file = save_media_file(directory, context.media.len() + 1, extension, bytes)?
+        context.media.insert(move source, move file)
+    }
+    odt_decode_document(archive, roots, mut context, mut metadata)?
+}

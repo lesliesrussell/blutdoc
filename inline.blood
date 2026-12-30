@@ -1,0 +1,192 @@
+namespace blutdoc
+
+struct LinkTarget {
+    label: str,
+    url: str,
+    title: str,
+    end: u64,
+}
+
+fn link_target(text: str, opening: u64) -> Option<LinkTarget> {
+    let label_end = opening + 1
+    let brackets: u64 = 0
+    while label_end < text.len() {
+        let byte = text.byte(label_end)
+        if byte == 93 && brackets == 0 { break }
+        if byte == 91 { brackets = brackets + 1 }
+        if byte == 93 { brackets = brackets - 1 }
+        if byte == 92 && label_end + 1 < text.len() { label_end = label_end + 1 }
+        label_end = label_end + 1
+    }
+    if label_end + 1 >= text.len() || text.byte(label_end + 1) != 40 { return .None }
+    let start = label_end + 2
+    let cursor = start
+    let url = ""
+    if cursor < text.len() && text.byte(cursor) == 60 {
+        let close = text.find_from(">", cursor + 1) ?? text.len()
+        if close >= text.len() { return .None }
+        url = text[cursor + 1..close].clone().replace(" ", "%20")
+        cursor = close + 1
+    } else {
+        let parens: u64 = 0
+        while cursor < text.len() {
+            let byte = text.byte(cursor)
+            if byte == 32 || byte == 9 || byte == 10 || (byte == 41 && parens == 0) { break }
+            if byte == 40 { parens = parens + 1 }
+            if byte == 41 { parens = parens - 1 }
+            cursor = cursor + 1
+        }
+        if parens != 0 { return .None }
+        url = text[start..cursor].clone()
+    }
+    let after_url = cursor
+    while cursor < text.len() && (text.byte(cursor) == 32 || text.byte(cursor) == 9 || text.byte(cursor) == 10) {
+        cursor = cursor + 1
+    }
+    let title = ""
+    if cursor > after_url && cursor < text.len() && (text.byte(cursor) == 34 || text.byte(cursor) == 39) {
+        let quote = text[cursor..cursor + 1]
+        let close = text.find_from(quote, cursor + 1) ?? text.len()
+        if close >= text.len() { return .None }
+        title = text[cursor + 1..close].clone()
+        cursor = close + 1
+        while cursor < text.len() && (text.byte(cursor) == 32 || text.byte(cursor) == 9) { cursor = cursor + 1 }
+    }
+    if cursor >= text.len() || text.byte(cursor) != 41 { return .None }
+    .Some(LinkTarget {
+        label: text[opening + 1..label_end].clone(),
+        url,
+        title,
+        end: cursor + 1,
+    })
+}
+
+fn html_image(target: LinkTarget, depth: u64) -> str {
+    let alt = html_escape(inline_text(target.label, false, depth))
+    let url = html_escape(target.url)
+    let title = link_title(target)
+    if alt.is_empty() { "<img src=\"$url\"$title />" }
+    else { "<img src=\"$url\"$title alt=\"$alt\" />" }
+}
+
+fn link_title(target: LinkTarget) -> str {
+    if target.title.is_empty() { "" }
+    else { " title=\"${html_escape(target.title)}\"" }
+}
+
+fn html_paragraph(text: str, markdown: bool, mut notes: NoteState) -> str {
+    if markdown && text.starts_with("![") {
+        if link_target(text, 1) is .Some(image) {
+            if image.end == text.len() && !image.label.is_empty() {
+                let caption = inline_render(image.label, true, 0, mut notes)
+                let img = html_image(set_image_extension(image, notes.image_extension), 0)
+                let legend = "<figcaption aria-hidden=\"true\">$caption</figcaption>\n"
+                let content = if notes.figure_above { "$legend$img\n" } else { "$img\n$legend" }
+                return "<figure>\n$content</figure>\n"
+            }
+        }
+    }
+    let paragraph = "<p>${display_with_notes(text, .Html, markdown, mut notes)}</p>"
+    if notes.wrap == .Auto { "${wrap_prose(paragraph, notes.columns, true)}\n" }
+    else { "$paragraph\n" }
+}
+
+fn entity_at(text: str, start: u64) -> Option<(str, u64)> {
+    let end = start + 1
+    while end < text.len() && end - start <= 64 {
+        let byte = text.byte(end)
+        if byte == 59 {
+            let decoded = decode_entity(text[start + 1..end])?
+            return .Some((decoded, end + 1))
+        }
+        if byte != 35 && !(byte >= 48 && byte <= 57) && !(byte >= 65 && byte <= 90) &&
+            !(byte >= 97 && byte <= 122) { break }
+        end = end + 1
+    }
+    .None
+}
+
+@derive(Copy, Eq)
+enum InlineDecoration { Strike, Super, Sub }
+
+struct DecorationSpan {
+    kind: InlineDecoration,
+    content: str,
+    end: u64,
+}
+
+fn decoration_close(text: str, start: u64, marker: u8, count: u64) -> u64 {
+    let i = start
+    while i < text.len() {
+        let byte = text.byte(i)
+        if count == 1 && html_space(byte) { return text.len() }
+        if byte == 92 && i + 1 < text.len() {
+            i = i + 2
+            continue
+        }
+        if byte == marker && (count == 1 || (i + 1 < text.len() && text.byte(i + 1) == marker)) { return i }
+        i = i + 1
+    }
+    text.len()
+}
+
+fn inline_decoration(text: str, cursor: u64) -> Option<DecorationSpan> {
+    let marker = text.byte(cursor)
+    let start = cursor + 1
+    if marker == 126 && start + 1 < text.len() && text.byte(start) == 126 &&
+        !html_space(text.byte(start + 1)) && text.byte(start + 1) != 126 {
+        let strike_start = start + 1
+        let close = decoration_close(text, strike_start, marker, 2)
+        if close > strike_start && close < text.len() && !html_space(text.byte(close - 1)) {
+            let content = text[strike_start..close].clone().replace("\\ ", " ")
+            return .Some(DecorationSpan { kind: .Strike, content, end: close + 2 })
+        }
+    }
+    let close = decoration_close(text, start, marker, 1)
+    if close == text.len() { return .None }
+    let kind = if marker == 94 { InlineDecoration.Super } else { InlineDecoration.Sub }
+    let content = text[start..close].clone().replace("\\ ", " ")
+    .Some(DecorationSpan { kind, content, end: close + 1 })
+}
+
+fn plain_decoration(body: str, kind: InlineDecoration) -> str {
+    if kind == .Strike { return "~~$body~~" }
+    let superscript = kind == .Super
+    let out = ""
+    for i in 0..body.len() {
+        let byte = body.byte(i)
+        let value = match byte {
+            48 => if superscript { "⁰" } else { "₀" },
+            49 => if superscript { "¹" } else { "₁" },
+            50 => if superscript { "²" } else { "₂" },
+            51 => if superscript { "³" } else { "₃" },
+            52 => if superscript { "⁴" } else { "₄" },
+            53 => if superscript { "⁵" } else { "₅" },
+            54 => if superscript { "⁶" } else { "₆" },
+            55 => if superscript { "⁷" } else { "₇" },
+            56 => if superscript { "⁸" } else { "₈" },
+            57 => if superscript { "⁹" } else { "₉" },
+            43 => if superscript { "⁺" } else { "₊" },
+            45 => if superscript { "⁻" } else { "₋" },
+            61 => if superscript { "⁼" } else { "₌" },
+            40 => if superscript { "⁽" } else { "₍" },
+            41 => if superscript { "⁾" } else { "₎" },
+            _ => return if superscript { "^($body)" } else { "_($body)" },
+        }
+        out.push(value)
+    }
+    out
+}
+
+fn set_image_extension(target: LinkTarget, extension: str) -> LinkTarget {
+    if extension.is_empty() || target.url.is_empty() || target.url.starts_with("#") || target.url.starts_with("data:") {
+        return target.clone()
+    }
+    let url = target.url
+    let split = std.num.min(url.find("?") ?? url.len(), url.find("#") ?? url.len())
+    let path = url[0..split].clone()
+    let parts = path.split("/")
+    if parts.is_empty() || parts[parts.len() - 1].contains(".") || path.ends_with("/") { return target.clone() }
+    LinkTarget { label: target.label.clone(), url: "$path.$extension${url[split..url.len()]}",
+        title: target.title.clone(), end: target.end }
+}

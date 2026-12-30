@@ -1,0 +1,65 @@
+namespace blutdoc
+
+fn docx_test_part(parts: Vec<ZipEntry>, path: str) -> str {
+    for part in parts {
+        if part.name == path { return std.text.from_utf8_slice(part.bytes) ?? "" }
+    }
+    ""
+}
+
+test "DOCX emits document styles, relationships, and escaped XML" {
+    let metadata: Map<str, str> = Map.new()
+    metadata.insert("title", "A & B")
+    let source = "# Heading\n\n**bold** *italic* `code` [site](https://example.org/?a=1&b=2) [jump](#heading)."
+    let parts = docx_package(read_document(source, true), true, metadata) ?? []
+    let document = docx_test_part(parts, "word/document.xml")
+    let links = docx_test_part(parts, "word/_rels/document.xml.rels")
+    let core = docx_test_part(parts, "docProps/core.xml")
+    assert document.contains("<w:pStyle w:val=\"Heading1\"/>")
+    assert document.contains("<w:rPr><w:b/></w:rPr>")
+    assert document.contains("<w:rPr><w:i/></w:rPr>")
+    assert document.contains("<w:rStyle w:val=\"VerbatimChar\"/>")
+    assert document.contains("<w:bookmarkStart w:id=\"1\" w:name=\"B1\"/>")
+    assert document.contains("<w:hyperlink w:anchor=\"B1\">")
+    assert links.contains("Target=\"https://example.org/?a=1&amp;b=2\" TargetMode=\"External\"")
+    assert core.contains("<dc:title>A &amp; B</dc:title>")
+}
+
+test "DOCX uses native list numbering and header cells" {
+    let source = "3) First\n   - Nested\n4) Next\n\n| A | B |\n|---|---:|\n| x | y |\n"
+    let metadata: Map<str, str> = Map.new()
+    let blocks = read_document(source, true)
+    let parts = docx_package(blocks, true, metadata) ?? []
+    let document = docx_test_part(parts, "word/document.xml")
+    assert document.contains("<w:ilvl w:val=\"0\"/><w:numId w:val=\"1\"/>")
+    assert document.contains("<w:ilvl w:val=\"1\"/><w:numId w:val=\"2\"/>")
+    assert document.contains("<w:tblHeader/>")
+    assert document.contains("<w:jc w:val=\"right\"/>")
+    let numbering = docx_test_part(parts, "word/numbering.xml")
+    assert numbering.contains("<w:lvlOverride w:ilvl=\"0\"><w:startOverride w:val=\"3\"/>")
+    assert numbering.contains("<w:lvlText w:val=\"%1)\"/>")
+    let archive = write_docx(blocks, true, metadata) ?? []
+    assert archive.len() > 4
+    assert archive[0] == 80 && archive[1] == 75 && archive[2] == 3 && archive[3] == 4
+}
+
+test "DOCX embeds each raster image once and keeps drawing IDs unique" {
+    let base64 = "iVBORw0KGgoAAAANSUhEUgAAABAAAAAICAIAAAB/FOjAAAAAE0lEQVR4nGMQCeghCTGMaqCFBgCq3XgBVamtxAAAAABJRU5ErkJggg=="
+    let bytes = std.enc.base64_decode_vec(std.bytes.of_str(base64), .Standard) ?? []
+    let .Some((pixels_w, pixels_h)) = docx_image_size(bytes, "png") else { assert false; return }
+    assert pixels_w == 16 && pixels_h == 8
+    let (width, height) = docx_image_emu(pixels_w, pixels_h)
+    let media: Map<str, DocxMedia> = Map.new()
+    media.insert("sample.png", DocxMedia { id: 1, extension: "png", mime: "image/png", width, height, bytes })
+    let source = "![Sample caption](sample.png)\n\nAn inline ![small image](sample.png)."
+    let metadata: Map<str, str> = Map.new()
+    let parts = docx_package_media(read_document(source, true), true, metadata, move media) ?? []
+    let document = docx_test_part(parts, "word/document.xml")
+    assert document.contains("<wp:extent cx=\"203200\" cy=\"101600\"/>")
+    assert document.contains("<wp:docPr id=\"1\" name=\"Picture 1\" descr=\"Sample caption\"")
+    assert document.contains("<wp:docPr id=\"2\" name=\"Picture 2\" descr=\"small image\"")
+    assert docx_test_part(parts, "[Content_Types].xml").contains("Extension=\"png\" ContentType=\"image/png\"")
+    let media_count: u64 = 0
+    for part in parts { if part.name == "word/media/image-1.png" { media_count = media_count + 1 } }
+    assert media_count == 1
+}

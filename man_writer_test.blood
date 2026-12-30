@@ -1,0 +1,28 @@
+namespace blutdoc
+
+test "man output writes headings, paragraphs, links, lists, quotes and code" {
+    let source = "# Field notes\n\nA *brief* report with **important** findings, `literal text`, and a [reference](https://example.org).\n\n## Field notes\n\n- One\n- Two\n  - Two A\n  - Two B\n\n3. Three\n4. Four\n\n> A quotation.\n>\n> > A nested quotation.\n\n~~~text\n<&>\n~~~\n"
+    let expected = ".SH Field notes\nA \\f[I]brief\\f[R] report with \\f[B]important\\f[R] findings, \\f[CR]literal text\\f[R], and a \\c\n.UR https://example.org\nreference\n.UE \\c\n\\&.\n.SS Field notes\n.IP \\(bu 2\nOne\n.IP \\(bu 2\nTwo\n.RS 2\n.IP \\(bu 2\nTwo A\n.IP \\(bu 2\nTwo B\n.RE\n.IP \"3.\" 3\nThree\n.IP \"4.\" 3\nFour\n.RS\n.PP\nA quotation.\n.RS\n.PP\nA nested quotation.\n.RE\n.RE\n.IP\n.EX\n<&>\n.EE\n"
+    let notes = NoteState {}
+    assert write_man(read_document(source, true), true, false, Map.new(), mut notes) == expected
+}
+
+test "man output writes tbl tables and figure descriptions" {
+    let source = "| Left | Center | Right |\n| :--- | :----: | ----: |\n| *east* | `x|y` | 12 |\n| west | none | 42 |\n\n![A fox](fox.png \"Field photo\")"
+    let expected = ".PP\n.TS\ntab(@);\nl c r.\nT{\nLeft\nT}@T{\nCenter\nT}@T{\nRight\nT}\n_\nT{\n\\f[I]east\\f[R]\nT}@T{\n\\f[CR]x|y\\f[R]\nT}@T{\n12\nT}\nT{\nwest\nT}@T{\nnone\nT}@T{\n42\nT}\n.TE\n[IMAGE: A fox]\nA fox\n"
+    let notes = NoteState {}
+    assert write_man(read_document(source, true), true, false, Map.new(), mut notes) == expected
+}
+
+test "standalone man output writes metadata and prevents literal roff requests" {
+    let source = "# NAME\n\nexample - a tool\n\n~~~\n.BR no request\n~~~"
+    let metadata: Map<str, str> = Map.new()
+    metadata.insert("title", "Tool(1)")
+    metadata.insert("date", "2026-12-28")
+    metadata.insert("author", "Ada")
+    let notes = NoteState {}
+    let roff = write_man(read_document(source, true), true, true, metadata, mut notes)
+    assert roff.contains(".TH \"Tool\" \"1\" \"2026\\-12\\-28\" \"\"\n")
+    assert roff.contains(".EX\n\\&.BR no request\n.EE\n")
+    assert roff.ends_with(".SH AUTHORS\nAda.\n")
+}

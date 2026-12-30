@@ -1,0 +1,344 @@
+namespace blutdoc
+
+struct JsonHighlightFrame {
+    array: bool,
+    key: bool,
+}
+
+struct HighlightTokens {
+    current: str = "",
+    pending: str = "",
+    html: str = "",
+}
+
+fn highlight_flush(mut tokens: HighlightTokens) {
+    if tokens.pending.is_empty() { return }
+    let class = tokens.current
+    let content = html_escape(tokens.pending)
+    if class.is_empty() { tokens.html.push(content) }
+    else { tokens.html.push("<span class=\"$class\">$content</span>") }
+    tokens.pending = ""
+}
+
+fn highlight_token(mut tokens: HighlightTokens, class: str, text: str) {
+    if tokens.current != class {
+        highlight_flush(mut tokens)
+        tokens.current = class.clone()
+    }
+    tokens.pending.push(text)
+}
+
+fn highlight_escape_end(line: str, start: u64) -> (u64, bool) {
+    if start + 1 >= line.len() { return (line.len(), false) }
+    let next = line.byte(start + 1)
+    let end = start + 2
+    while end < line.len() && !line.is_char_boundary(end) { end = end + 1 }
+    if next == 117 {
+        let limit = start + 6
+        while end < line.len() && end < limit {
+            if !std.text.is_ascii_hexdigit(line.byte(end)) { break }
+            end = end + 1
+        }
+        return (end, end == limit)
+    }
+    (end, next == 34 || next == 92 || next == 47 || next == 98 || next == 102 || next == 110 || next == 114 || next == 116)
+}
+
+fn highlight_json_string(line: str, start: u64, key: bool, mut tokens: HighlightTokens) -> u64 {
+    let class = if key { "dt" } else { "st" }
+    let i = start + 1
+    let last = start
+    while i < line.len() {
+        if line.byte(i) == 34 {
+            highlight_token(mut tokens, class, line[last..i + 1])
+            return i + 1
+        }
+        if line.byte(i) == 92 {
+            highlight_token(mut tokens, class, line[last..i])
+            let (end, good) = highlight_escape_end(line, i)
+            highlight_token(mut tokens, if good { "ch" } else { "er" }, line[i..end])
+            last = end
+            i = end
+        } else {
+            i = i + 1
+            while i < line.len() && !line.is_char_boundary(i) { i = i + 1 }
+        }
+    }
+    highlight_token(mut tokens, class, line[last..line.len()])
+    line.len()
+}
+
+fn highlight_json_value(value: str) -> str {
+    if value == "null" || value == "true" || value == "false" { return "kw" }
+    if !value.is_empty() && (std.text.is_ascii_digit(value.byte(0)) || value.byte(0) == 45) {
+        let numeric = try {
+            let parsed = std.json.Value.parse(value)?
+            parsed is .Number { .. }
+        } catch { _ => false }
+        if numeric { return if value.contains(".") { "fl" } else { "dv" } }
+    }
+    "er"
+}
+
+fn highlight_json_line(line: str, mut stack: Vec<JsonHighlightFrame>) -> str {
+    let tokens = HighlightTokens {}
+    let i: u64 = 0
+    while i < line.len() {
+        let byte = line.byte(i)
+        let end = i + 1
+        let token = ""
+        let top = stack.len()
+        if byte == 32 || byte == 9 {
+            while end < line.len() && (line.byte(end) == 32 || line.byte(end) == 9) { end = end + 1 }
+        } else if byte == 34 {
+            let key = top > 0 && stack[top - 1].key
+            i = highlight_json_string(line, i, key, mut tokens)
+            continue
+        } else if byte == 123 || byte == 91 {
+            let array = byte == 91
+            stack.push(JsonHighlightFrame { array, key: !array })
+            token = if array { "ot" } else { "fu" }
+        } else if byte == 125 || byte == 93 {
+            if top > 0 { let _ = stack.pop() ?? JsonHighlightFrame { array: false, key: false } }
+            token = if byte == 93 { "ot" } else { "fu" }
+        } else if byte == 58 || byte == 44 {
+            let array = top > 0 && stack[top - 1].array
+            if top > 0 && !array { stack[top - 1].key = byte == 44 }
+            token = if array { "ot" } else { "fu" }
+        } else {
+            while end < line.len() {
+                let next = line.byte(end)
+                if next == 32 || next == 9 || next == 34 || next == 44 || next == 58 ||
+                    next == 91 || next == 93 || next == 123 || next == 125 { break }
+                end = end + 1
+            }
+            token = highlight_json_value(line[i..end])
+        }
+        highlight_token(mut tokens, token, line[i..end])
+        i = end
+    }
+    highlight_flush(mut tokens)
+    tokens.html
+}
+
+fn highlight_code(block: Block, index: u64) -> Option<str> {
+    let classes = block.classes.clone()
+    if !block.info.is_empty() {
+        let name = block.info.split(" ")[0].clone()
+        let lower = name.lower()
+        classes.push(if lower == "json" || lower == "bash" || lower == "sh" { move lower } else { move name })
+    }
+    let language = ""
+    for class in classes {
+        let lower = class.lower()
+        if lower == "json" { language = "json"; break }
+        if lower == "sh" || lower == "bash" { language = "bash"; break }
+    }
+    if language.is_empty() { return .None }
+    let numbered = classes.contains("numberLines") || classes.contains("number-lines") || classes.contains("numberlines")
+    let id = if block.identifier.is_empty() { "cb$index" } else { html_escape(block.identifier) }
+    let start: u64 = 1
+    for attr in block.attributes {
+        if attr.key == "startFrom" {
+            let parsed = std.num.parse_u64(attr.value) ?? 1
+            if parsed > 0 && parsed < 4294967296 { start = parsed }
+        }
+    }
+    let wrapper = block.clone()
+    wrapper.classes = []
+    let wrapping_attrs = html_block_attributes(wrapper, "")
+    let pre_class = rendered_classes(classes, if numbered { "sourceCode numberSource" } else { "sourceCode" })
+    let reset = if start == 1 { "" } else { " style=\"counter-reset: source-line ${start - 1};\"" }
+    let out = "<div class=\"sourceCode\" id=\"$id\"$wrapping_attrs><pre class=\"${html_escape(pre_class)}\"><code class=\"sourceCode $language\"$reset>"
+    let stack: Vec<JsonHighlightFrame> = []
+    for i in 0..block.lines.len() {
+        if i > 0 { out.push("\n") }
+        let n = start + i
+        let id = "$id-$n"
+        let anchor = if numbered { " aria-label=\"$n\"" } else { " aria-hidden=\"true\" tabindex=\"-1\"" }
+        out.push("<span id=\"$id\"><a href=\"#$id\"$anchor></a>")
+        if language == "json" { out.push(highlight_json_line(block.lines[i], mut stack)) }
+        else { out.push(shell_highlight_line(block.lines[i], 0)) }
+        out.push("</span>")
+    }
+    out.push("</code></pre></div>\n")
+    .Some(out)
+}
+
+fn shell_name_byte(byte: u8) -> bool {
+    std.text.is_ascii_alpha(byte) || std.text.is_ascii_digit(byte) || byte == 95
+}
+
+fn shell_variable_end(line: str, start: u64) -> u64 {
+    let i = start + 1
+    if i >= line.len() { return start }
+    let byte = line.byte(i)
+    if byte == 123 {
+        let end = line.find_from("}", i + 1) ?? line.len()
+        return if end < line.len() { end + 1 } else { start }
+    }
+    if byte == 36 || byte == 64 || byte == 42 || byte == 63 || byte == 35 || byte == 33 ||
+        byte == 45 || std.text.is_ascii_digit(byte) { return i + 1 }
+    while i < line.len() && shell_name_byte(line.byte(i)) { i = i + 1 }
+    if i == start + 1 { start } else { i }
+}
+
+fn shell_highlight_quote(line: str, start: u64, mut tokens: HighlightTokens) -> u64 {
+    let marker = line.byte(start)
+    let i = start + 1
+    let literal = start
+    while i < line.len() {
+        let byte = line.byte(i)
+        if byte == marker {
+            highlight_token(mut tokens, "st", line[literal..i + 1])
+            return i + 1
+        }
+        if marker == 34 && byte == 92 && i + 1 < line.len() {
+            let after = line.byte(i + 1)
+            if after == 92 || after == 34 || after == 36 || after == 96 {
+                highlight_token(mut tokens, "st", line[literal..i])
+                highlight_token(mut tokens, "dt", line[i..i + 2])
+                i = i + 2
+                literal = i
+                continue
+            }
+        } else if marker == 34 && byte == 36 {
+            let end = shell_variable_end(line, i)
+            if end > i {
+                highlight_token(mut tokens, "st", line[literal..i])
+                highlight_token(mut tokens, "va", line[i..end])
+                i = end
+                literal = end
+                continue
+            }
+        }
+        i = i + 1
+        while i < line.len() && !line.is_char_boundary(i) { i = i + 1 }
+    }
+    highlight_token(mut tokens, "st", line[literal..line.len()])
+    line.len()
+}
+
+fn shell_command_class(word: str) -> str {
+    match word {
+        "echo" | "printf" | "cd" | "exit" | "test" | "[" | "]" | "[[" | "]]" | "source" | "." |
+        "true" | "false" | "export" | "set" | "unset" | "read" | "shift" | "eval" | "exec" |
+        "alias" | "unalias" | "command" | "type" | "builtin" | "wait" | "trap" | "return" |
+        "local" | "declare" | "readonly" | "pushd" | "popd" | "pwd" | "help" | "jobs" | "fg" |
+        "bg" | "ulimit" | "umask" | "getopts" | "hash" | "history" => "bu",
+        "awk" | "basename" | "cat" | "chmod" | "chown" | "cmp" | "cp" | "cut" | "date" | "diff" |
+        "dirname" | "find" | "grep" | "head" | "ls" | "mkdir" | "mktemp" | "mv" | "rm" |
+        "rmdir" | "sed" | "sleep" | "sort" | "tail" | "tar" | "tee" | "touch" | "tr" | "uname" |
+        "uniq" | "wc" | "which" | "xargs" => "fu",
+        _ => "ex",
+    }
+}
+
+fn shell_operator(byte: u8) -> bool {
+    byte == 38 || byte == 59 || byte == 60 || byte == 62 || byte == 124
+}
+
+fn shell_highlight_line(line: str, depth: u64) -> str {
+    if depth >= 15 { return html_escape(line) }
+    let tokens = HighlightTokens {}
+    let i: u64 = 0
+    let command = true
+    let in_test = false
+    let assignment = false
+    while i < line.len() {
+        let byte = line.byte(i)
+        let end = i + 1
+        if byte == 32 || byte == 9 {
+            if assignment { assignment = false; command = true }
+            highlight_token(mut tokens, "", line[i..end])
+        } else if byte == 35 && (i == 0 || line.byte(i - 1) == 32 || line.byte(i - 1) == 9 ||
+            shell_operator(line.byte(i - 1))) {
+            highlight_token(mut tokens, "co", line[i..line.len()])
+            break
+        } else if byte == 34 || byte == 39 {
+            end = shell_highlight_quote(line, i, mut tokens)
+            command = false
+        } else if byte == 92 && i + 1 < line.len() {
+            end = i + 2
+            while end < line.len() && !line.is_char_boundary(end) { end = end + 1 }
+            highlight_token(mut tokens, "dt", line[i..end])
+        } else if byte == 36 && i + 1 < line.len() && line.byte(i + 1) == 40 {
+            let close = line.find_from(")", i + 2) ?? line.len()
+            highlight_token(mut tokens, "va", "$$(")
+            highlight_flush(mut tokens)
+            tokens.html.push(shell_highlight_line(line[i + 2..close].clone(), depth + 1))
+            if close < line.len() { highlight_token(mut tokens, "va", ")"); end = close + 1 }
+            else { end = close }
+        } else if byte == 36 {
+            let after = shell_variable_end(line, i)
+            if after > i { end = after }
+            highlight_token(mut tokens, if after > i { "va" } else { "" }, line[i..end])
+        } else if byte == 96 {
+            let close = line.find_from("`", i + 1) ?? line.len()
+            highlight_token(mut tokens, "kw", "`")
+            highlight_flush(mut tokens)
+            tokens.html.push(shell_highlight_line(line[i + 1..close].clone(), depth + 1))
+            if close < line.len() { highlight_token(mut tokens, "kw", "`"); end = close + 1 }
+            else { end = close }
+        } else if byte == 42 || byte == 63 {
+            highlight_token(mut tokens, "pp", line[i..end])
+        } else if shell_operator(byte) {
+            let redirection = byte == 60 || byte == 62
+            if end < line.len() && (line.byte(end) == byte || (redirection && line.byte(end) == 38)) {
+                end = end + 1
+            }
+            highlight_token(mut tokens, if redirection { "op" } else { "kw" }, line[i..end])
+            command = !redirection
+        } else {
+            while end < line.len() {
+                let next = line.byte(end)
+                if next == 32 || next == 9 || next == 34 || next == 39 || next == 36 || next == 61 ||
+                    next == 92 || next == 96 || next == 42 || next == 63 || shell_operator(next) {
+                    break
+                }
+                end = end + 1
+            }
+            let word = line[i..end]
+            let kind = ""
+            let prefix_option = word.starts_with("-") && word.len() > 1
+            let assign = end < line.len() && line.byte(end) == 61
+            let boundary = i == 0 || line.byte(i - 1) == 32 || line.byte(i - 1) == 9 || shell_operator(line.byte(i - 1))
+            if assign && command {
+                kind = "va"
+                command = false
+                assignment = true
+            } else if prefix_option && boundary {
+                kind = if in_test { "ot" } else { "at" }
+            } else if word == "[" || word == "[[" {
+                kind = "bu"
+                command = false
+                in_test = true
+            } else if word == "]" || word == "]]" {
+                kind = "bu"
+                in_test = false
+            } else if word == "if" || word == "elif" || word == "then" || word == "else" ||
+                word == "while" || word == "until" || word == "do" || word == "!" {
+                kind = "cf"
+                command = true
+            } else if word == "fi" || word == "done" || word == "for" || word == "select" ||
+                word == "case" || word == "esac" {
+                kind = "cf"
+                command = false
+            } else if word == "in" {
+                kind = "kw"
+                command = false
+            } else if command {
+                kind = shell_command_class(word)
+                command = false
+            }
+            highlight_token(mut tokens, kind, word)
+            if assign && (kind == "va" || kind == "at") {
+                highlight_token(mut tokens, "op", "=")
+                end = end + 1
+            }
+        }
+        i = end
+    }
+    highlight_flush(mut tokens)
+    tokens.html
+}

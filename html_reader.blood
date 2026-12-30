@@ -1,0 +1,702 @@
+namespace blutdoc
+
+struct HtmlTag {
+    name: str,
+    attributes: Map<str, str> = Map.new(),
+    closing: bool = false,
+    terminal: bool = false,
+    end: u64,
+}
+
+struct HtmlNode {
+    name: str = "",
+    text: str = "",
+    attributes: Map<str, str> = Map.new(),
+    children: Vec<HtmlNode> = [],
+}
+
+fn html_space(byte: u8) -> bool {
+    byte == 32 || byte == 9 || byte == 10 || byte == 12 || byte == 13
+}
+
+fn html_letter(byte: u8) -> bool {
+    (byte >= 65 && byte <= 90) || (byte >= 97 && byte <= 122)
+}
+
+fn html_name_byte(byte: u8) -> bool {
+    html_letter(byte) || (byte >= 48 && byte <= 57) || byte == 45 || byte == 58 || byte == 95
+}
+
+fn html_skip_space(text: str, position: u64) -> u64 {
+    let i = position
+    while i < text.len() && html_space(text.byte(i)) { i = i + 1 }
+    i
+}
+
+fn html_void(name: str) -> bool {
+    match name {
+        "area" | "base" | "br" | "col" | "embed" | "hr" | "img" | "input" | "link" |
+        "meta" | "param" | "source" | "track" | "wbr" => true,
+        _ => false,
+    }
+}
+
+fn html_tag(text: str, opening: u64) -> Option<HtmlTag> {
+    let i = opening + 1
+    if i >= text.len() { return .None }
+    if text[i..text.len()].starts_with("!--") {
+        let end = text.find_from("-->", i + 3) ?? text.len()
+        return .Some(HtmlTag { name: "", terminal: true, end: std.num.min(end + 3, text.len()) })
+    }
+    if text.byte(i) == 33 || text.byte(i) == 63 {
+        let end = text.find_from(">", i + 1) ?? text.len()
+        return .Some(HtmlTag { name: "", terminal: true, end: std.num.min(end + 1, text.len()) })
+    }
+    let closing = text.byte(i) == 47
+    if closing { i = i + 1 }
+    if i >= text.len() || !html_letter(text.byte(i)) { return .None }
+    let start = i
+    while i < text.len() && html_name_byte(text.byte(i)) { i = i + 1 }
+    let name = text[start..i].clone().lower()
+    let tag = HtmlTag { terminal: html_void(name), name, closing, end: 0 }
+    while i < text.len() {
+        i = html_skip_space(text, i)
+        if i >= text.len() { break }
+        if text.byte(i) == 60 { return .None }
+        if text.byte(i) == 62 {
+            tag.end = i + 1
+            return .Some(move tag)
+        }
+        if text.byte(i) == 47 && i + 1 < text.len() && text.byte(i + 1) == 62 {
+            tag.terminal = true
+            tag.end = i + 2
+            return .Some(move tag)
+        }
+        let key_start = i
+        while i < text.len() && html_name_byte(text.byte(i)) { i = i + 1 }
+        if i == key_start {
+            i = i + 1
+            while i < text.len() && !text.is_char_boundary(i) { i = i + 1 }
+            continue
+        }
+        let key = text[key_start..i].clone().lower()
+        i = html_skip_space(text, i)
+        let value = ""
+        if i < text.len() && text.byte(i) == 61 {
+            i = html_skip_space(text, i + 1)
+            if i < text.len() && (text.byte(i) == 34 || text.byte(i) == 39) {
+                let quote = text.byte(i)
+                i = i + 1
+                let value_start = i
+                while i < text.len() && text.byte(i) != quote { i = i + 1 }
+                value = html_entities(text[value_start..i])
+                if i < text.len() { i = i + 1 }
+            } else {
+                let value_start = i
+                while i < text.len() && !html_space(text.byte(i)) && text.byte(i) != 62 { i = i + 1 }
+                value = html_entities(text[value_start..i])
+            }
+        }
+        if !tag.attributes.contains(key) { tag.attributes.insert(move key, move value) }
+    }
+    .None
+}
+
+fn html_entity_end(text: str, start: u64) -> u64 {
+    let end = start
+    let numeric = end < text.len() && text.byte(end) == 35
+    let hex = false
+    if numeric {
+        end = end + 1
+        hex = end < text.len() && (text.byte(end) == 120 || text.byte(end) == 88)
+        if hex { end = end + 1 }
+    }
+    while end < text.len() {
+        let byte = text.byte(end)
+        if !(byte >= 48 && byte <= 57) &&
+            !(html_letter(byte) && (!numeric || (hex && (byte <= 70 || (byte >= 97 && byte <= 102))))) {
+            break
+        }
+        end = end + 1
+    }
+    end
+}
+
+fn html_entity_value(token: str) -> Option<str> {
+    let .Some(value) = decode_entity(token) else { return .None }
+    if token.starts_with("#") && value.len() == 2 && value.byte(0) == 194 &&
+        value.byte(1) >= 128 && value.byte(1) <= 159 {
+        return .Some(std.text.from_scalar(std.text.windows_1252_char(value.byte(1))))
+    }
+    .Some(value)
+}
+
+fn html_legacy_entity(token: str) -> bool {
+    if token.starts_with("#") { return true }
+    match token {
+        "amp" | "AMP" | "lt" | "LT" | "gt" | "GT" | "quot" | "QUOT" | "nbsp" |
+        "copy" | "COPY" | "reg" | "REG" | "cent" | "pound" | "yen" => true,
+        _ => false,
+    }
+}
+
+fn html_entities(text: str) -> str {
+    let result = ""
+    let i: u64 = 0
+    while i < text.len() {
+        let next = text.find_from("&", i) ?? text.len()
+        result.push(text[i..next])
+        if next == text.len() { break }
+        let end = html_entity_end(text, next + 1)
+        let semicolon = end < text.len() && text.byte(end) == 59
+        let token = text[next + 1..end]
+        if semicolon || html_legacy_entity(token) {
+            if html_entity_value(token) is .Some(decoded) {
+                result.push(decoded)
+                i = if semicolon { end + 1 } else { end }
+                continue
+            }
+        }
+        result.push("&")
+        i = next + 1
+    }
+    result
+}
+
+fn html_block_element(name: str) -> bool {
+    match name {
+        "address" | "article" | "aside" | "blockquote" | "body" | "dd" | "details" |
+        "dialog" | "div" | "dl" | "dt" | "fieldset" | "figcaption" | "figure" |
+        "footer" | "form" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" |
+        "header" | "hgroup" | "hr" | "html" | "li" | "main" | "nav" | "ol" |
+        "p" | "pre" | "section" | "summary" | "table" | "ul" => true,
+        _ => false,
+    }
+}
+
+fn html_closes_before(current: str, next: str) -> bool {
+    (current == "p" && html_block_element(next)) ||
+        (current == "li" && next == "li") ||
+        ((current == "dt" || current == "dd") && (next == "dt" || next == "dd")) ||
+        ((current == "td" || current == "th") && (next == "td" || next == "th" || next == "tr")) ||
+        (current == "tr" && next == "tr") ||
+        ((current == "thead" || current == "tbody" || current == "tfoot") &&
+            (next == "thead" || next == "tbody" || next == "tfoot")) ||
+        (current == "head" && next == "body")
+}
+
+fn html_nodes(text: str, mut i: u64, mut open: Vec<str>) -> Vec<HtmlNode> {
+    let nodes: Vec<HtmlNode> = []
+    while i < text.len() {
+        let next = text.find_from("<", i) ?? text.len()
+        if next > i {
+            nodes.push(HtmlNode { text: html_entities(text[i..next]) })
+            i = next
+            if i == text.len() { break }
+        }
+        let .Some(tag) = html_tag(text, i) else {
+            nodes.push(HtmlNode { text: "<" })
+            i = i + 1
+            continue
+        }
+        if !open.is_empty() {
+            let current = open[open.len() - 1]
+            if tag.closing {
+                if tag.name == current { i = tag.end; break }
+                if open.contains(tag.name) { break }
+            } else if html_closes_before(current, tag.name) { break }
+        }
+        i = tag.end
+        if tag.closing || tag.name.is_empty() { continue }
+        if tag.name == "script" || tag.name == "style" || tag.name == "textarea" || tag.name == "title" {
+            if !tag.terminal { html_skip_raw(text, tag.name, mut i) }
+            continue
+        }
+        let children: Vec<HtmlNode> = []
+        if !tag.terminal && open.len() < 64 {
+            open.push(tag.name.clone())
+            children = html_nodes(text, mut i, mut open)
+            let _ = open.pop() ?? ""
+        }
+        nodes.push(HtmlNode { name: tag.name.clone(), attributes: tag.attributes.clone(), children })
+    }
+    nodes
+}
+
+fn html_skip_raw(text: str, name: str, mut i: u64) {
+    while i < text.len() {
+        let close = text.find_from("</", i) ?? text.len()
+        i = close
+        if close == text.len() { break }
+        if html_tag(text, close) is .Some(tag) {
+            if tag.closing && tag.name == name { i = tag.end; return }
+        }
+        i = close + 2
+    }
+}
+
+fn html_attribute(node: HtmlNode, name: str) -> str {
+    node.attributes.get(name) ?? ""
+}
+
+fn html_classes(value: str) -> Vec<str> {
+    let classes: Vec<str> = []
+    let normalized = value.replace("\t", " ").replace("\n", " ").replace("\r", " ")
+    for name in normalized.split(" ") {
+        if !name.is_empty() { classes.push(name.clone()) }
+    }
+    classes
+}
+
+fn html_extra_attributes(node: HtmlNode) -> Vec<Attribute> {
+    let attributes: Vec<Attribute> = []
+    for key in node.attributes.keys_view() {
+        if key != "id" && key != "class" {
+            let name = if key.starts_with("data-") && key.len() > 5 {
+                let suffix = key[5..key.len()]
+                if suffix == "lang" || suffix == "dir" || suffix == "title" || suffix == "style" ||
+                    suffix == "role" || suffix == "tabindex" || suffix.starts_with("aria-") ||
+                    suffix.starts_with("data-") { key.clone() }
+                else { suffix.clone() }
+            } else { key.clone() }
+            attributes.push(Attribute { key: name, value: html_attribute(node, key) })
+        }
+    }
+    attributes
+}
+
+fn html_literal(text: str) -> str {
+    let result = ""
+    let i: u64 = 0
+    while i < text.len() {
+        let byte = text.byte(i)
+        if html_space(byte) {
+            result.push(" ")
+            i = html_skip_space(text, i)
+            continue
+        }
+        if byte == 38 {
+            let end = html_entity_end(text, i + 1)
+            if end < text.len() && text.byte(end) == 59 && decode_entity(text[i + 1..end]).is_some() {
+                result.push("\\")
+            }
+        }
+        if byte == 36 || byte == 92 || byte == 96 || byte == 42 || byte == 95 || byte == 94 || byte == 126 || byte == 91 ||
+            byte == 93 || (byte == 33 && i + 1 < text.len() && text.byte(i + 1) == 91) {
+            result.push("\\")
+        }
+        let end = i + 1
+        while end < text.len() && !text.is_char_boundary(end) { end = end + 1 }
+        result.push(text[i..end])
+        i = end
+    }
+    result
+}
+
+fn html_text_content(node: HtmlNode, mut out: str) {
+    if node.name.is_empty() { out.push(node.text) }
+    for child in node.children { html_text_content(child, mut out) }
+}
+
+fn html_link_destination(url: str, title: str) -> str {
+    let escaped = url.replace("<", "%3C").replace(">", "%3E").replace("\n", "%0A").replace(" ", "%20")
+    let destination = if escaped.contains("(") || escaped.contains(")") { "<$escaped>" } else { move escaped }
+    if title.is_empty() { return "($destination)" }
+    if !title.contains("\"") { return "($destination \"$title\")" }
+    if !title.contains("'") { return "($destination '$title')" }
+    "($destination)"
+}
+
+fn html_code_span(node: HtmlNode) -> str {
+    let code = ""
+    html_text_content(node, mut code)
+    let fence = "`"
+    let i: u64 = 0
+    while i < code.len() {
+        let next = code.find_from("`", i) ?? code.len()
+        if next == code.len() { break }
+        let run = fence_length(code[next..code.len()], 96)
+        while fence.len() <= run { fence.push("`") }
+        i = next + run
+    }
+    if code.is_empty() { return "" }
+    if code.starts_with("`") || code.ends_with("`") || code.starts_with(" ") || code.ends_with(" ") {
+        "$fence $code $fence"
+    } else {
+        "$fence$code$fence"
+    }
+}
+
+fn html_trim_spaces(text: str, leading: bool) -> str {
+    let start: u64 = 0
+    let end = text.len()
+    if leading {
+        while start < end && text.byte(start) == 32 { start = start + 1 }
+    }
+    while end > start && text.byte(end - 1) == 32 { end = end - 1 }
+    text[start..end].clone()
+}
+
+fn html_preformatted(node: HtmlNode) -> Block {
+    let text = ""
+    html_text_content(node, mut text)
+    let value = ""
+    let start: u64 = 0
+    while start < text.len() {
+        let end = text.find_from("\n", start) ?? text.len()
+        let line = text[start..end].clone().replace(" ", " ")
+        value.push(html_literal(line))
+        if end < text.len() { value.push("\\\n") }
+        start = end + 1
+    }
+    Block { kind: .Paragraph, lines: [value], html_origin: true, paragraph_plain: true }
+}
+
+fn html_marked(text: str, marker: str) -> str {
+    let inner = html_trim_spaces(text, true)
+    if inner.is_empty() { return text.clone() }
+    let before = if text.starts_with(" ") { " " } else { "" }
+    let after = if text.ends_with(" ") { " " } else { "" }
+    "$before$marker$inner$marker$after"
+}
+
+fn html_inline(node: HtmlNode) -> str {
+    html_inline_depth(node, 0)
+}
+
+fn html_inline_depth(node: HtmlNode, quote_depth: u64) -> str {
+    match node.name {
+        "" => html_literal(node.text),
+        "br" => "\\\n",
+        "img" => {
+            let src = html_attribute(node, "src")
+            let alt = html_literal(html_attribute(node, "alt"))
+            let title = html_attribute(node, "title")
+            "![$alt]${html_link_destination(src, title)}"
+        },
+        "code" | "tt" | "kbd" | "samp" => html_code_span(node),
+        _ => {
+            let content = html_inlines_depth(node.children, if node.name == "q" { quote_depth + 1 } else { quote_depth })
+            match node.name {
+                "b" | "strong" => html_marked(content, if content.contains("*") { "__" } else { "**" }),
+                "em" | "i" => html_marked(content, if content.contains("*") { "_" } else { "*" }),
+                "del" | "s" | "strike" => html_marked(content, "~~"),
+                "q" => {
+                    if quote_depth % 2 == 0 { "“${html_trim_spaces(content, true)}”" }
+                    else { "‘${html_trim_spaces(content, true)}’" }
+                },
+                "sup" | "sub" => {
+                    let marker = if node.name == "sup" { "^" } else { "~" }
+                    let body = html_trim_spaces(content, true).replace(" ", "\\ ")
+                    "$marker$body$marker"
+                },
+                "a" => {
+                    let href = html_attribute(node, "href")
+                    if href.is_empty() && !node.attributes.contains("href") { return move content }
+                    let title = html_attribute(node, "title")
+                    "[$content]${html_link_destination(href, title)}"
+                },
+                _ => move content,
+            }
+        },
+    }
+}
+
+fn html_inlines(nodes: Vec<HtmlNode>) -> str {
+    html_inlines_depth(nodes, 0)
+}
+
+fn html_inlines_depth(nodes: Vec<HtmlNode>, quote_depth: u64) -> str {
+    let out = ""
+    for node in nodes {
+        let text = html_inline_depth(node, quote_depth)
+        if node.name == "br" { out = html_trim_spaces(out, false) }
+        if out.ends_with(" ") || out.ends_with("\n") { out.push(text.trim_start()) }
+        else { out.push(text) }
+    }
+    out
+}
+
+fn html_add_paragraph(mut pending: str, mut blocks: Vec<Block>) {
+    let line = html_trim_spaces(pending, true)
+    if !line.is_empty() { blocks.push(Block { kind: .Paragraph, lines: [line], html_origin: true, paragraph_plain: true }) }
+    pending = ""
+}
+
+fn html_list(node: HtmlNode) -> Block {
+    let ordered = node.name == "ol"
+    let kind = if ordered { BlockKind.OrderedList } else { BlockKind.BulletList }
+    let level = if ordered { std.num.parse_u64(html_attribute(node, "start")) ?? 1 } else { 0 }
+    let items: Vec<Vec<Block>> = []
+    let loose = false
+    for child in node.children {
+        if child.name != "li" { continue }
+        let blocks = html_blocks_mode(child.children, true)
+        for item in blocks {
+            if item.kind == .Paragraph && !item.paragraph_plain { loose = true }
+        }
+        items.push(move blocks)
+    }
+    Block { kind, level, items, loose, html_origin: true }
+}
+
+fn html_cell_alignment(cell: HtmlNode) -> Alignment {
+    let align = html_attribute(cell, "align").lower()
+    let style = html_attribute(cell, "style").lower().replace(" ", "")
+    if align == "left" || style.contains("text-align:left") { return .Left }
+    if align == "center" || style.contains("text-align:center") { return .Center }
+    if align == "right" || style.contains("text-align:right") { return .Right }
+    .Default
+}
+
+fn html_collect_rows(nodes: Vec<HtmlNode>, mut rows: Vec<Vec<str>>, mut align: Vec<Alignment>, mut header: bool, in_head: bool) {
+    for node in nodes {
+        if node.name == "thead" || node.name == "tbody" || node.name == "tfoot" {
+            html_collect_rows(node.children, mut rows, mut align, mut header, node.name == "thead")
+        }
+        if node.name != "tr" { continue }
+        let row: Vec<str> = []
+        let all_headings = true
+        let column: u64 = 0
+        for cell in node.children {
+            if cell.name != "td" && cell.name != "th" { continue }
+            if cell.name != "th" { all_headings = false }
+            row.push(html_inlines(cell.children).trim())
+            let alignment = html_cell_alignment(cell)
+            if align.len() == column {
+                align.push(alignment)
+            } else if align[column] == .Default {
+                align[column] = alignment
+            }
+            column = column + 1
+        }
+        if !row.is_empty() {
+            if rows.is_empty() { header = in_head || all_headings }
+            rows.push(move row)
+        }
+    }
+}
+
+fn html_table(node: HtmlNode) -> Option<Block> {
+    let rows: Vec<Vec<str>> = []
+    let align: Vec<Alignment> = []
+    let header = false
+    html_collect_rows(node.children, mut rows, mut align, mut header, false)
+    if rows.is_empty() { return .None }
+    if !header {
+        let with_header: Vec<Vec<str>> = [[]]
+        for row in move rows { with_header.push(move row) }
+        rows = move with_header
+    }
+    let caption = ""
+    for child in node.children {
+        if child.name == "caption" { caption = html_inlines(child.children).trim() }
+    }
+    .Some(Block { kind: .Table, rows, align, caption, table_header: header, html_origin: true })
+}
+
+fn html_code_block(node: HtmlNode) -> Block {
+    let text = ""
+    html_text_content(node, mut text)
+    let names = html_attribute(node, "class")
+    let identifier = html_attribute(node, "id")
+    let attributes = html_extra_attributes(node)
+    for child in node.children {
+        if child.name != "code" { continue }
+        if names.is_empty() { names = html_attribute(child, "class") }
+        if identifier.is_empty() { identifier = html_attribute(child, "id") }
+        if attributes.is_empty() { attributes = html_extra_attributes(child) }
+        break
+    }
+    let classes: Vec<str> = []
+    let info = ""
+    for name in html_classes(names) {
+        let normalized = if name.starts_with("language-") { name[9..name.len()].clone() } else { name.clone() }
+        if info.is_empty() { info = move normalized }
+        else { classes.push(move normalized) }
+    }
+    Block { kind: .Code, lines: text.lines(), info, explicit_id: !identifier.is_empty(), identifier, classes, attributes }
+}
+
+fn html_blocks(nodes: Vec<HtmlNode>) -> Vec<Block> {
+    html_blocks_mode(nodes, false)
+}
+
+fn html_blocks_mode(nodes: Vec<HtmlNode>, in_item: bool) -> Vec<Block> {
+    let blocks: Vec<Block> = []
+    let pending = ""
+    for node in nodes {
+        if node.name == "head" { continue }
+        if !html_block_element(node.name) {
+            let text = html_inline(node)
+            if node.name == "br" { pending = html_trim_spaces(pending, false) }
+            if pending.ends_with(" ") || pending.ends_with("\n") { pending.push(text.trim_start()) }
+            else { pending.push(text) }
+            continue
+        }
+        html_add_paragraph(mut pending, mut blocks)
+        match node.name {
+            "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
+                let level = (node.name.byte(1) - 48).to_u64()
+                let title = html_inlines(node.children).trim()
+                let identifier = html_attribute(node, "id")
+                let classes = html_classes(html_attribute(node, "class"))
+                let attributes = html_extra_attributes(node)
+                blocks.push(Block { kind: .Heading, level, lines: [title], explicit_id: !identifier.is_empty(),
+                    identifier, classes, attributes, html_origin: true })
+
+            },
+            "p" => {
+                let line = html_trim_spaces(html_inlines(node.children), true)
+                if !line.is_empty() { blocks.push(Block { kind: .Paragraph, lines: [line], html_origin: true }) }
+            },
+            "hr" => blocks.push(Block { kind: .Rule }),
+            "pre" => {
+                let code = false
+                for child in node.children {
+                    if child.name == "code" { code = true; break }
+                }
+                if code { blocks.push(html_code_block(node)) }
+                else { blocks.push(html_preformatted(node)) }
+            },
+            "blockquote" => blocks.push(Block { kind: .Quote, children: html_blocks(node.children) }),
+            "ul" | "ol" => blocks.push(html_list(node)),
+            "table" => { if html_table(node) is .Some(table) { blocks.push(table.clone()) } },
+            "figure" => {
+                if html_figure(node) is .Some(figure) { blocks.push(figure.clone()) }
+                else {
+                    let children = html_blocks(node.children)
+                    for nested in move children { blocks.push(move nested) }
+                }
+            },
+            _ => {
+                let children = html_blocks(node.children)
+                for nested in move children { blocks.push(move nested) }
+            },
+        }
+    }
+    html_add_paragraph(mut pending, mut blocks)
+    let promote = false
+    for block in blocks {
+        if (block.kind == .Paragraph && !block.paragraph_plain) ||
+            block.kind == .Quote || block.kind == .Heading ||
+            (!in_item && (block.kind == .BulletList || block.kind == .OrderedList)) {
+            promote = true
+            break
+        }
+    }
+    if promote {
+        for block in mut blocks { block.paragraph_plain = false }
+    }
+    blocks
+}
+
+fn read_html(source: str) -> Vec<Block> {
+    let text = source.replace("\r\n", "\n").replace("\r", "\n")
+    let position: u64 = 0
+    let open: Vec<str> = []
+    html_blocks(html_nodes(text, mut position, mut open))
+}
+
+fn html_figure(node: HtmlNode) -> Option<Block> {
+    let image = ""
+    let caption: Vec<Block> = []
+    let loose = false
+    for child in node.children {
+        if child.name == "img" && image.is_empty() {
+            image = html_inline(child)
+        } else if child.name == "figcaption" {
+            caption = html_blocks(child.children)
+            for item in child.children {
+                if html_block_element(item.name) { loose = true }
+            }
+        }
+    }
+    if image.is_empty() { return .None }
+    let identifier = html_attribute(node, "id")
+    .Some(Block { kind: .Figure, lines: [image], children: caption, identifier, loose, html_origin: true })
+}
+
+fn write_html_figure(block: Block, format: Format, markdown: bool, mut ids: Set<str>, mut notes: NoteState, mut out: str) {
+    let image = block.lines[0]
+    let .Some(target) = link_target(image, 1) else { return }
+    if format == .Html {
+        let id = if block.identifier.is_empty() { "" } else { " id=\"${html_escape(block.identifier)}\"" }
+        let img = html_image(set_image_extension(target, notes.image_extension), 0)
+        out.push("<figure$id>\n")
+        if !notes.figure_above { out.push("$img\n") }
+        if !block.children.is_empty() {
+            let caption = ""
+            write_blocks(block.children, .Html, markdown, !block.loose, mut ids, mut notes, mut caption)
+            if caption.ends_with("\n") { caption = caption[0..caption.len() - 1].clone() }
+            let same_alt = block.children.len() == 1 && block.children[0].kind == .Paragraph &&
+                inline_text(std.text.join(block.children[0].lines, "\n"), false, 0) == inline_text(target.label, false, 0)
+            let hidden = if same_alt { " aria-hidden=\"true\"" } else { "" }
+            out.push("<figcaption$hidden>$caption</figcaption>\n")
+        }
+        if notes.figure_above { out.push("$img\n") }
+        out.push("</figure>\n")
+    } else if format == .Markdown {
+        if block.children.len() > 1 || (block.children.len() == 1 && block.children[0].kind != .Paragraph) {
+            write_html_figure(block, .Html, markdown, mut ids, mut notes, mut out)
+            return
+        }
+        let label = if block.children.is_empty() { "" } else { std.text.join(block.children[0].lines, " ") }
+        let destination = html_link_destination(target.url, target.title)
+        let attributes = ""
+        if !block.identifier.is_empty() { attributes.push("#${block.identifier}") }
+        if target.label != label {
+            if !attributes.is_empty() { attributes.push(" ") }
+            attributes.push("alt=\"${html_escape(inline_text(target.label, false, 0))}\"")
+        }
+        out.push("![$label]$destination")
+        if !attributes.is_empty() { out.push("{$attributes}") }
+        out.push("\n")
+    } else if format == .Plain || format == .Pdf {
+        out.push("[${inline_text(target.label, false, 0)}]\n")
+    }
+}
+
+fn read_html_document(source: str, mut metadata: Map<str, str>) -> Vec<Block> {
+    let i: u64 = 0
+    let open: Vec<str> = []
+    let roots = html_nodes(source, mut i, mut open)
+    let html: Vec<HtmlNode> = []
+    epub_collect(roots, "html", mut html)
+    if !html.is_empty() {
+        let lang = html[0].attributes.get("lang") ?? (html[0].attributes.get("xml:lang") ?? "")
+        if !lang.is_empty() { metadata.insert("lang", move lang) }
+    }
+    let heads: Vec<HtmlNode> = []
+    epub_collect(roots, "head", mut heads)
+    if !heads.is_empty() {
+        for node in heads[0].children {
+            if node.name != "meta" { continue }
+            let name = html_attribute(node, "name")
+            let value = html_attribute(node, "content")
+            if !name.is_empty() && !value.is_empty() { metadata.insert(move name, move value) }
+        }
+        let cursor: u64 = 0
+        let in_head = false
+        while cursor < source.len() {
+            let next = source.find_from("<", cursor) ?? source.len()
+            if next == source.len() { break }
+            let .Some(tag) = html_tag(source, next) else { cursor = next + 1; continue }
+            cursor = tag.end
+            if tag.name == "head" { in_head = !tag.closing; continue }
+            if !in_head || tag.closing { continue }
+            if tag.name == "script" || tag.name == "style" {
+                html_skip_raw(source, tag.name, mut cursor)
+            } else if tag.name == "title" {
+                let start = cursor
+                html_skip_raw(source, "title", mut cursor)
+                if cursor > start {
+                    let title = source[start..cursor].clone().split("</")
+                    if !title.is_empty() { metadata.insert("title", html_entities(title[0]).trim()) }
+                }
+                break
+            }
+        }
+    }
+    html_blocks(roots)
+}

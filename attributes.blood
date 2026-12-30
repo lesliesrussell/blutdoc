@@ -1,0 +1,125 @@
+namespace blutdoc
+
+struct Attribute {
+    key: str,
+    value: str,
+}
+
+struct BlockAttributes {
+    identifier: str = "",
+    classes: Vec<str> = [],
+    values: Vec<Attribute> = [],
+}
+
+fn attribute_name(text: str) -> bool {
+    if text.is_empty() { return false }
+    for i in 0..text.len() {
+        let byte = text.byte(i)
+        if !std.text.is_ascii_alpha(byte) && !std.text.is_ascii_digit(byte) &&
+            byte != 45 && byte != 95 && byte != 58 && byte != 46 { return false }
+    }
+    true
+}
+
+fn parse_attributes(text: str) -> Option<BlockAttributes> {
+    if !text.starts_with("{") || !text.ends_with("}") { return .None }
+    let parsed = BlockAttributes {}
+    let end = text.len() - 1
+    let i: u64 = 1
+    let matched = false
+    while i < end {
+        let byte = text.byte(i)
+        if byte == 32 || byte == 9 { i = i + 1; continue }
+        let start = i
+        while i < end && text.byte(i) != 32 && text.byte(i) != 9 && text.byte(i) != 61 {
+            i = i + 1
+        }
+        let token = text[start..i]
+        if token.is_empty() { return .None }
+        if byte == 35 || byte == 46 {
+            let value = token[1..token.len()].clone()
+            if !attribute_name(value) { return .None }
+            if byte == 35 { parsed.identifier = move value }
+            else { parsed.classes.push(move value) }
+        } else {
+            if i >= end || text.byte(i) != 61 || !attribute_name(token) { return .None }
+            i = i + 1
+            if i >= end { return .None }
+            let delimiter = text.byte(i)
+            if delimiter == 34 || delimiter == 39 {
+                i = i + 1
+                let value_start = i
+                while i < end && text.byte(i) != delimiter { i = i + 1 }
+                if i >= end { return .None }
+                parsed.values.push(Attribute { key: token.clone(), value: text[value_start..i].clone() })
+                i = i + 1
+                if i < end && text.byte(i) != 32 && text.byte(i) != 9 { return .None }
+            } else {
+                let value_start = i
+                while i < end && text.byte(i) != 32 && text.byte(i) != 9 { i = i + 1 }
+                if i == value_start { return .None }
+                parsed.values.push(Attribute { key: token.clone(), value: text[value_start..i].clone() })
+            }
+        }
+        matched = true
+    }
+    if matched { .Some(parsed) } else { .None }
+}
+
+fn set_block_attributes(mut block: Block, attributes: BlockAttributes) {
+    block.identifier = attributes.identifier.clone()
+    block.explicit_id = !block.identifier.is_empty()
+    block.classes = attributes.classes.clone()
+    block.attributes = attributes.values.clone()
+}
+
+fn heading_attributes(mut block: Block) {
+    if block.lines.is_empty() { return }
+    let i = block.lines.len() - 1
+    let line = block.lines[i]
+    let start = line.find(" {") ?? line.len()
+    if start == line.len() { return }
+    let remaining = line[start + 1..line.len()].clone()
+    if parse_attributes(remaining) is .Some(parsed) {
+        let title = line[0..start].trim()
+        set_block_attributes(mut block, parsed)
+        block.lines[i] = move title
+    }
+}
+
+fn rendered_classes(classes: Vec<str>, prepend: str) -> str {
+    let joined = std.text.join(classes, " ")
+    if prepend.is_empty() { joined }
+    else if joined.is_empty() { prepend.clone() }
+    else { "$prepend $joined" }
+}
+
+fn html_block_attributes(block: Block, prepend_class: str) -> str {
+    let out = ""
+    let classes = rendered_classes(block.classes, prepend_class)
+    if !classes.is_empty() { out.push(" class=\"${html_escape(classes)}\"") }
+    for attr in block.attributes {
+        let key = attr.key
+        let name = if key == "lang" || key == "dir" || key == "title" || key == "style" ||
+            key == "role" || key == "tabindex" || key.starts_with("aria-") || key.starts_with("data-") {
+            key.clone()
+        } else { "data-$key" }
+        out.push(" $name=\"${html_escape(attr.value)}\"")
+    }
+    out
+}
+
+fn markdown_attributes(block: Block, include_id: bool) -> str {
+    let out = ""
+    if include_id && !block.identifier.is_empty() { out.push("#${block.identifier}") }
+    for class in block.classes {
+        if !out.is_empty() { out.push(" ") }
+        out.push(".$class")
+    }
+    for attr in block.attributes {
+        if !out.is_empty() { out.push(" ") }
+        let value = attr.value.replace("\"", "\\\"")
+        out.push("${attr.key}=\"$value\"")
+    }
+    if out.is_empty() { "" } else { " {$out}" }
+}

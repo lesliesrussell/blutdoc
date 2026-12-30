@@ -1,0 +1,42 @@
+namespace blutdoc
+
+fn completion_flags(help: str) -> Vec<str> {
+    let flags: Vec<str> = []
+    let cursor: u64 = 0
+    while cursor < help.len() {
+        let start = help.find_from("--", cursor) ?? help.len()
+        if start == help.len() { break }
+        let end = start + 2
+        while end < help.len() {
+            let byte = help.byte(end)
+            if !std.text.is_ascii_alpha(byte) && !std.text.is_ascii_digit(byte) && byte != 45 { break }
+            end = end + 1
+        }
+        if end > start + 2 {
+            let flag = help[start..end].clone()
+            if !flags.contains(flag) { flags.push(move flag) }
+        }
+        cursor = end
+    }
+    flags
+}
+
+fn shell_completion(shell: str) -> str fails { UsageError } {
+    let flags = completion_flags(help_text())
+    match shell {
+        "bash" => {
+            let words = std.text.join(flags, " ")
+            "complete -o default -W '$words' blutdoc\n"
+        },
+        "zsh" => {
+            let words = std.text.join(flags, " ")
+            "#compdef blutdoc\n_arguments '*:option or file:((${words}))'\n"
+        },
+        "fish" => {
+            let output = ""
+            for flag in flags { output.push("complete -c blutdoc -l ${flag[2..flag.len()]}\n") }
+            output
+        },
+        _ => fail UsageError { message: "completion is available for bash, zsh, and fish" },
+    }
+}

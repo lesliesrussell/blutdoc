@@ -1,0 +1,575 @@
+namespace blutdoc
+
+@derive(Copy, Eq)
+enum MathStop { End, Brace, Bracket, Right, Cell }
+
+struct MathCursor {
+    position: u64 = 0,
+    display: bool = false,
+    normal: bool = false,
+}
+
+struct MathAtom {
+    xml: str,
+    left_operand: bool = true,
+    limits: bool = false,
+    limit_name: str = "",
+}
+
+fn math_add_row(content: str, count: u64) -> str {
+    if count == 1 { content.clone() } else { "<mrow>$content</mrow>" }
+}
+
+fn math_token(tag: str, value: str, normal: bool) -> str {
+    let style = if normal { " mathvariant=\"normal\"" } else { "" }
+    "<$tag$style>${html_escape(value)}</$tag>"
+}
+
+fn math_delimiter(symbol: str, opening: bool, stretchy: bool) -> str {
+    if symbol.is_empty() { return "" }
+    let form = if opening { "prefix" } else { "postfix" }
+    let stretch = if stretchy { "true" } else { "false" }
+    "<mo stretchy=\"$stretch\" form=\"$form\">${html_escape(symbol)}</mo>"
+}
+
+fn math_skip(text: str, mut state: MathCursor) {
+    state.position = html_skip_space(text, state.position)
+}
+
+fn math_command(text: str, mut state: MathCursor) -> Option<str> {
+    let start = state.position + 1
+    if start >= text.len() { return .None }
+    let end = start + 1
+    if html_letter(text.byte(start)) {
+        while end < text.len() && html_letter(text.byte(end)) { end = end + 1 }
+    } else if !text.is_char_boundary(end) {
+        while end < text.len() && !text.is_char_boundary(end) { end = end + 1 }
+    }
+    state.position = end
+    .Some(text[start..end].clone())
+}
+
+fn math_command_is(text: str, position: u64, name: str) -> bool {
+    if position >= text.len() || text.byte(position) != 92 { return false }
+    let end = position + 1 + name.len()
+    end <= text.len() && text.is_char_boundary(end) && text[position + 1..end] == name &&
+        (!html_letter(name.byte(0)) || end == text.len() || !html_letter(text.byte(end)))
+}
+
+fn math_stops(text: str, position: u64, stop: MathStop) -> bool {
+    if position == text.len() { return stop == .End }
+    match stop {
+        .End => false,
+        .Brace => text.byte(position) == 125,
+        .Bracket => text.byte(position) == 93,
+        .Right => math_command_is(text, position, "right"),
+        .Cell => text.byte(position) == 38 || math_command_is(text, position, "\\") || math_command_is(text, position, "end"),
+    }
+}
+
+fn math_sequence(text: str, mut state: MathCursor, stop: MathStop, depth: u64) -> Option<str> {
+    if depth >= 48 { return .None }
+    let content = ""
+    let count: u64 = 0
+    let left_operand = false
+    loop {
+        math_skip(text, mut state)
+        if math_stops(text, state.position, stop) { break }
+        if state.position >= text.len() { return .None }
+        let atom = math_atom(text, mut state, left_operand, false, depth + 1)?
+        content.push(math_scripts(text, mut state, atom, depth + 1)?)
+        count = count + 1
+        left_operand = atom.left_operand
+    }
+    .Some(if stop == .Right || stop == .Cell { move content } else { math_add_row(content, count) })
+}
+
+fn math_scripts(text: str, mut state: MathCursor, atom: MathAtom, depth: u64) -> Option<str> {
+    let below: Option<str> = .None
+    let above: Option<str> = .None
+    let limits = atom.limits && state.display
+    math_skip(text, mut state)
+    if math_command_is(text, state.position, "limits") {
+        limits = true
+        state.position = state.position + 7
+    } else if math_command_is(text, state.position, "nolimits") {
+        limits = false
+        state.position = state.position + 9
+    }
+    loop {
+        math_skip(text, mut state)
+        if state.position >= text.len() { break }
+        let byte = text.byte(state.position)
+        if byte == 95 || byte == 94 {
+            if (byte == 95 && below.is_some()) || (byte == 94 && above.is_some()) { return .None }
+            state.position = state.position + 1
+            let argument = math_atom(text, mut state, false, true, depth + 1)?
+            if byte == 95 { below = .Some(argument.xml.clone()) }
+            else { above = .Some(argument.xml.clone()) }
+        } else if byte == 39 && above.is_none() {
+            let count = fence_length(text[state.position..text.len()], 39)
+            state.position = state.position + count
+            let primes = match count {
+                1 => "′", 2 => "″", 3 => "‴", 4 => "⁗",
+                _ => return .None,
+            }
+            above = .Some(math_token("mo", primes, false))
+        } else {
+            break
+        }
+    }
+    let base = if limits && !atom.limit_name.is_empty() { math_token("mi", atom.limit_name, true) } else { atom.xml.clone() }
+    match (below, above) {
+        (.None, .None) => .Some(atom.xml.clone()),
+        (.Some(sub), .None) => {
+            let tag = if limits { "munder" } else { "msub" }
+            .Some("<$tag>$base$sub</$tag>")
+        },
+        (.None, .Some(sup)) => {
+            let tag = if limits { "mover" } else { "msup" }
+            .Some("<$tag>$base$sup</$tag>")
+        },
+        (.Some(sub), .Some(sup)) => {
+            let tag = if limits { "munderover" } else { "msubsup" }
+            .Some("<$tag>$base$sub$sup</$tag>")
+        },
+    }
+}
+
+fn math_digit(byte: u8) -> bool {
+    byte >= 48 && byte <= 57
+}
+
+fn math_number(text: str, mut state: MathCursor, single: bool) -> str {
+    let beginning = state.position
+    let end = beginning + 1
+    if !single {
+        let decimal = text.byte(beginning) == 46
+        while end < text.len() {
+            let byte = text.byte(end)
+            if byte == 46 && !decimal && end + 1 < text.len() && math_digit(text.byte(end + 1)) {
+                decimal = true
+            } else if !math_digit(byte) {
+                break
+            }
+            end = end + 1
+        }
+    }
+    state.position = end
+    math_token("mn", text[beginning..end], state.normal)
+}
+
+fn math_atom(text: str, mut state: MathCursor, left_operand: bool, single: bool, depth: u64) -> Option<MathAtom> {
+    if depth >= 48 { return .None }
+    math_skip(text, mut state)
+    if state.position >= text.len() { return .None }
+    let i = state.position
+    let byte = text.byte(i)
+    if byte == 123 {
+        state.position = i + 1
+        let xml = math_sequence(text, mut state, .Brace, depth + 1)?
+        state.position = state.position + 1
+        return .Some(MathAtom { xml })
+    }
+    if byte == 92 {
+        let command = math_command(text, mut state)?
+        return math_control(text, mut state, command, left_operand, depth + 1)
+    }
+    if math_digit(byte) || (!single && byte == 46 && i + 1 < text.len() && math_digit(text.byte(i + 1))) {
+        return .Some(MathAtom { xml: math_number(text, mut state, single) })
+    }
+    if byte == 125 || byte == 94 || byte == 95 || byte == 36 || byte == 38 || byte == 37 { return .None }
+    let end = i + 1
+    while end < text.len() && !text.is_char_boundary(end) { end = end + 1 }
+    state.position = end
+    let value = text[i..end].clone()
+    if byte == 40 || byte == 41 || byte == 91 || byte == 93 || byte == 124 {
+        let opening = byte == 40 || byte == 91 || byte == 124
+        return .Some(MathAtom { xml: math_delimiter(value, opening, false), left_operand: !opening })
+    }
+    if byte == 126 { return .Some(MathAtom { xml: "<mspace width=\"0.222em\"></mspace>", left_operand }) }
+    if byte == 43 || byte == 45 || byte == 42 {
+        let symbol = if byte == 45 { "−" } else { move value }
+        return .Some(MathAtom { xml: math_token(if left_operand { "mo" } else { "mi" }, symbol, state.normal), left_operand: !left_operand })
+    }
+    if byte == 61 || byte == 60 || byte == 62 || byte == 58 || byte == 59 || byte == 44 {
+        return .Some(MathAtom { xml: math_token("mo", value, state.normal), left_operand: false })
+    }
+    .Some(MathAtom { xml: math_token("mi", value, state.normal) })
+}
+
+fn math_delimiter_name(command: str) -> str {
+    match command {
+        "(" | ")" | "[" | "]" | "|" | "{" | "}" => command.clone(),
+        "lbrace" => "{", "rbrace" => "}",
+        "langle" => "⟨", "rangle" => "⟩",
+        "lfloor" => "⌊", "rfloor" => "⌋", "lceil" => "⌈", "rceil" => "⌉",
+        "vert" | "lvert" | "rvert" => "|",
+        "Vert" | "lVert" | "rVert" => "‖",
+        _ => "",
+    }
+}
+
+fn math_read_delimiter(text: str, mut state: MathCursor) -> Option<str> {
+    math_skip(text, mut state)
+    let i = state.position
+    if i >= text.len() { return .None }
+    let byte = text.byte(i)
+    if byte == 46 {
+        state.position = i + 1
+        return .Some("")
+    }
+    if byte == 92 {
+        let command = math_command(text, mut state)?
+        let delimiter = math_delimiter_name(command)
+        if delimiter.is_empty() { return .None }
+        return .Some(delimiter)
+    }
+    if byte != 40 && byte != 41 && byte != 91 && byte != 93 && byte != 124 { return .None }
+    state.position = i + 1
+    .Some(text[i..i + 1].clone())
+}
+
+fn math_read_text(text: str, mut state: MathCursor) -> Option<str> {
+    math_skip(text, mut state)
+    let i = state.position
+    if i >= text.len() || text.byte(i) != 123 { return .None }
+    state.position = i + 1
+    let value = ""
+    let nested: u64 = 0
+    while state.position < text.len() {
+        let start = state.position
+        let byte = text.byte(start)
+        if byte == 125 && nested == 0 {
+            state.position = start + 1
+            return .Some(value)
+        }
+        if byte == 123 {
+            nested = nested + 1
+            state.position = start + 1
+        } else if byte == 125 {
+            nested = nested - 1
+            state.position = start + 1
+        } else if byte == 92 {
+            let sequence = math_command(text, mut state)?
+            if sequence.len() == 1 && !html_letter(sequence.byte(0)) {
+                value.push(sequence)
+                math_skip(text, mut state)
+            } else { return .None }
+        } else if html_space(byte) {
+            value.push(" ")
+            math_skip(text, mut state)
+        } else {
+            let end = start + 1
+            while end < text.len() && !text.is_char_boundary(end) { end = end + 1 }
+            value.push(text[start..end])
+            state.position = end
+        }
+    }
+    .None
+}
+
+fn math_function(name: str, limits: bool) -> MathAtom {
+    let label = math_token("mi", name, true)
+    MathAtom { xml: "<mrow>$label<mo>&#8289;</mo></mrow>", limits, limit_name: name.clone(), left_operand: false }
+}
+
+fn math_blackboard_letter(value: str) -> Option<str> {
+    if value.len() != 1 { return .None }
+    let byte = value.byte(0)
+    let letter = match byte {
+        67 => "ℂ", 72 => "ℍ", 78 => "ℕ", 80 => "ℙ", 81 => "ℚ", 82 => "ℝ", 90 => "ℤ",
+        _ if byte >= 65 && byte <= 90 => std.text.from_scalar(0x1D538 + (byte - 65).to_u32()),
+        _ if byte >= 97 && byte <= 122 => std.text.from_scalar(0x1D552 + (byte - 97).to_u32()),
+        _ if math_digit(byte) => std.text.from_scalar(0x1D7D8 + (byte - 48).to_u32()),
+        _ => return .None,
+    }
+    let tag = if math_digit(byte) { "mn" } else { "mi" }
+    .Some("<$tag mathvariant=\"double-struck\">$letter</$tag>")
+}
+
+fn math_matrix(text: str, mut state: MathCursor, depth: u64) -> Option<MathAtom> {
+    let environment = math_read_text(text, mut state)?
+    let (opening, closing) = match environment {
+        "matrix" | "aligned" => ("", ""),
+        "pmatrix" => ("(", ")"), "bmatrix" => ("[", "]"), "Bmatrix" => ("{", "}"),
+        "vmatrix" => ("|", "|"), "Vmatrix" => ("‖", "‖"), "cases" => ("{", ""),
+        _ => return .None,
+    }
+    let table = "<mtable><mtr>"
+    let column: u64 = 0
+    loop {
+        let content = math_sequence(text, mut state, .Cell, depth + 1)?
+        let alignment = if environment == "cases" { "left" }
+            else if environment != "aligned" { "center" }
+            else if column % 2 == 0 { "right" } else { "left" }
+        let padding = if environment == "aligned" { "; padding-$alignment: 0" } else { "" }
+        table.push("<mtd columnalign=\"$alignment\" style=\"text-align: $alignment$padding\">$content</mtd>")
+        if math_command_is(text, state.position, "end") {
+            state.position = state.position + 4
+            let end = math_read_text(text, mut state)?
+            if end != environment { return .None }
+            break
+        }
+        if text.byte(state.position) == 38 {
+            state.position = state.position + 1
+            column = column + 1
+        } else {
+            state.position = state.position + 2
+            math_skip(text, mut state)
+            if state.position < text.len() && text.byte(state.position) == 91 { return .None }
+            column = 0
+            table.push("</mtr><mtr>")
+        }
+    }
+    table.push("</mtr></mtable>")
+    if opening.is_empty() && closing.is_empty() { return .Some(MathAtom { xml: table }) }
+    let xml = "<mrow>${math_delimiter(opening, true, true)}$table${math_delimiter(closing, false, true)}</mrow>"
+    .Some(MathAtom { xml })
+}
+
+fn math_control(text: str, mut state: MathCursor, command: str, left_operand: bool, depth: u64) -> Option<MathAtom> {
+    match command {
+        "begin" => return math_matrix(text, mut state, depth + 1),
+        "frac" | "dfrac" | "tfrac" | "binom" => {
+            let numerator = math_atom(text, mut state, false, true, depth + 1)?
+            let denominator = math_atom(text, mut state, false, true, depth + 1)?
+            let body = "${numerator.xml}${denominator.xml}"
+            let xml = match command {
+                "dfrac" => "<mstyle displaystyle=\"true\"><mfrac>$body</mfrac></mstyle>",
+                "tfrac" => "<mstyle displaystyle=\"false\"><mfrac>$body</mfrac></mstyle>",
+                "binom" => "<mrow>${math_delimiter("(", true, true)}<mfrac linethickness=\"0\">$body</mfrac>${math_delimiter(")", false, true)}</mrow>",
+                _ => "<mfrac>$body</mfrac>",
+            }
+            return .Some(MathAtom { xml })
+        },
+        "sqrt" => {
+            math_skip(text, mut state)
+            let index: Option<str> = .None
+            if state.position < text.len() && text.byte(state.position) == 91 {
+                state.position = state.position + 1
+                index = .Some(math_sequence(text, mut state, .Bracket, depth + 1)?)
+                state.position = state.position + 1
+            }
+            let argument = math_atom(text, mut state, false, true, depth + 1)?
+            let xml = if index is .Some(value) { "<mroot>${argument.xml}$value</mroot>" }
+                else { "<msqrt>${argument.xml}</msqrt>" }
+            return .Some(MathAtom { xml })
+        },
+        "left" => {
+            let opening = math_read_delimiter(text, mut state)?
+            let content = math_sequence(text, mut state, .Right, depth + 1)?
+            state.position = state.position + 6
+            let closing = math_read_delimiter(text, mut state)?
+            let xml = "<mrow>${math_delimiter(opening, true, true)}$content${math_delimiter(closing, false, true)}</mrow>"
+            return .Some(MathAtom { xml })
+        },
+        "text" | "textrm" | "mbox" => {
+            let value = math_read_text(text, mut state)?
+            return .Some(MathAtom { xml: math_token("mtext", value, true) })
+        },
+        "mathrm" => {
+            let old = state.normal
+            state.normal = true
+            let rendered = math_atom(text, mut state, false, true, depth + 1)?
+            state.normal = old
+            return .Some(rendered)
+        },
+        "mathbb" => {
+            let value = math_read_text(text, mut state)?
+            return .Some(MathAtom { xml: math_blackboard_letter(value)? })
+        },
+        "operatorname" => {
+            let limits = state.position < text.len() && text.byte(state.position) == 42
+            if limits { state.position = state.position + 1 }
+            let value = math_read_text(text, mut state)?
+            return .Some(math_function(value, limits))
+        },
+        "sin" | "cos" | "tan" | "cot" | "sec" | "csc" | "arcsin" | "arccos" | "arctan" |
+        "sinh" | "cosh" | "tanh" | "coth" | "ln" | "log" | "lg" | "exp" | "det" | "gcd" | "ker" =>
+            return .Some(math_function(command, false)),
+        "lim" | "limsup" | "liminf" | "min" | "max" | "sup" | "inf" =>
+            return .Some(math_function(command, true)),
+        "overline" | "bar" | "hat" | "widehat" | "vec" | "dot" | "ddot" | "tilde" | "widetilde" | "underline" => {
+            let argument = math_atom(text, mut state, false, true, depth + 1)?
+            let accent = match command {
+                "overline" => "¯", "bar" => "‾", "hat" | "widehat" => "̂", "vec" => "→",
+                "dot" => "̇", "ddot" => "̈", "underline" => "_",
+                _ => "̃",
+            }
+            let tag = if command == "underline" { "munder" } else { "mover" }
+            return .Some(MathAtom { xml: "<$tag>${argument.xml}<mo accent=\"true\">$accent</mo></$tag>" })
+        },
+        _ => (),
+    }
+    math_control_symbol(command, left_operand, state.normal)
+}
+
+fn math_control_symbol(command: str, left_operand: bool, normal: bool) -> Option<MathAtom> {
+    let symbol = math_delimiter_name(command)
+    if !symbol.is_empty() {
+        let opening = command.starts_with("l") || command == "vert" || command == "Vert" ||
+            command == "|" || command == "{" || command == "[" || command == "("
+        return .Some(MathAtom { xml: math_delimiter(symbol, opening, false), left_operand: !opening })
+    }
+    let space = match command {
+        "," | "thinspace" => "0.167em", ":" | " " | "medspace" => "0.222em",
+        ";" | "thickspace" => "0.278em", "!" | "negthinspace" => "-0.167em",
+        "quad" => "1.0em", "qquad" => "2.0em", "enspace" => "0.5em",
+        _ => "",
+    }
+    if !space.is_empty() {
+        return .Some(MathAtom { xml: "<mspace width=\"$space\"></mspace>", left_operand })
+    }
+    let greek = match command {
+        "alpha" => "α", "beta" => "β", "gamma" => "γ", "delta" => "δ",
+        "epsilon" => "ϵ", "varepsilon" => "ε", "zeta" => "ζ", "eta" => "η",
+        "theta" => "θ", "vartheta" => "ϑ", "iota" => "ι", "kappa" => "κ", "varkappa" => "ϰ",
+        "lambda" => "λ", "mu" => "μ", "nu" => "ν", "xi" => "ξ", "omicron" => "ο",
+        "pi" => "π", "varpi" => "ϖ", "rho" => "ρ", "varrho" => "ϱ",
+        "sigma" => "σ", "varsigma" => "ς", "tau" => "τ", "upsilon" => "υ",
+        "phi" => "ϕ", "varphi" => "φ", "chi" => "χ", "psi" => "ψ", "omega" => "ω",
+        "Gamma" => "Γ", "Delta" => "Δ", "Theta" => "Θ", "Lambda" => "Λ", "Xi" => "Ξ",
+        "Pi" => "Π", "Sigma" => "Σ", "Upsilon" => "Υ", "Phi" => "Φ", "Psi" => "Ψ", "Omega" => "Ω",
+        _ => "",
+    }
+    if !greek.is_empty() {
+        return .Some(MathAtom { xml: math_token("mi", greek, normal || (command.byte(0) >= 65 && command.byte(0) <= 90)) })
+    }
+    let operator = match command {
+        "le" | "leq" => "≤", "ge" | "geq" => "≥", "ne" | "neq" => "≠",
+        "equiv" => "≡", "sim" => "∼", "simeq" => "≃", "approx" => "≈", "cong" => "≅",
+        "propto" => "∝", "in" => "∈", "notin" => "∉", "ni" | "owns" => "∋",
+        "subset" => "⊂", "supset" => "⊃", "subseteq" => "⊆", "supseteq" => "⊇",
+        "forall" => "∀", "exists" => "∃",
+        "to" | "rightarrow" | "longrightarrow" => "→", "gets" | "leftarrow" | "longleftarrow" => "←",
+        "leftrightarrow" | "longleftrightarrow" => "↔", "mapsto" | "longmapsto" => "↦",
+        "Rightarrow" | "Longrightarrow" | "implies" => "⇒",
+        "Leftarrow" | "Longleftarrow" => "⇐", "Leftrightarrow" | "Longleftrightarrow" | "iff" => "⇔",
+        "uparrow" => "↑", "downarrow" => "↓", "updownarrow" => "↕",
+        "perp" => "⟂", "parallel" => "∥", "mid" => "∣",
+        _ => "",
+    }
+    if !operator.is_empty() { return .Some(MathAtom { xml: math_token("mo", operator, normal), left_operand: false }) }
+    let binary = match command {
+        "pm" => "±", "mp" => "∓", "times" => "×", "div" => "÷", "cdot" => "⋅",
+        "ast" => "*", "star" => "⋆", "bullet" => "•", "circ" => "∘", "oplus" => "⊕", "otimes" => "⊗",
+        "cup" => "∪", "cap" => "∩", "setminus" => "\\", "lor" | "vee" => "∨", "land" | "wedge" => "∧",
+        _ => "",
+    }
+    if !binary.is_empty() {
+        return .Some(MathAtom { xml: math_token(if left_operand { "mo" } else { "mi" }, binary, normal), left_operand: !left_operand })
+    }
+    let large = match command {
+        "sum" => "∑", "prod" => "∏", "coprod" => "∐", "bigcup" => "⋃", "bigcap" => "⋂",
+        "bigvee" => "⋁", "bigwedge" => "⋀", "bigoplus" => "⨁", "bigotimes" => "⨂",
+        "int" => "∫", "iint" => "∬", "iiint" => "∭", "oint" => "∮",
+        _ => "",
+    }
+    if !large.is_empty() {
+        return .Some(MathAtom { xml: math_token("mo", large, normal),
+            limits: !command.contains("int"), left_operand: false })
+    }
+    let literal = match command {
+        "infty" => "∞", "partial" => "∂", "nabla" => "∇", "ell" => "ℓ",
+        "hbar" => "ℏ", "aleph" => "ℵ", "Re" => "ℜ", "Im" => "ℑ",
+        "emptyset" => "∅", "varnothing" => "⌀", "lnot" | "neg" => "¬", "nexists" => "∄",
+        "angle" => "∠", "prime" => "′", "ldots" | "dots" => "…", "cdots" => "⋯", "vdots" => "⋮", "ddots" => "⋱",
+        "#" | "$" | "%" | "&" | "_" | "^" => command.clone(),
+        _ => return .None,
+    }
+    .Some(MathAtom { xml: math_token("mi", literal, normal) })
+}
+
+struct MathFormula {
+    source: str,
+    display: bool,
+    end: u64,
+}
+
+fn math_formula_at(text: str, start: u64) -> Option<MathFormula> {
+    if start >= text.len() || text.byte(start) != 36 { return .None }
+    let width: u64 = if start + 1 < text.len() && text.byte(start + 1) == 36 { 2 } else { 1 }
+    let opening = start + width
+    if opening >= text.len() || (width == 1 && html_space(text.byte(opening))) { return .None }
+    let closing = opening
+    while closing < text.len() {
+        let byte = text.byte(closing)
+        if byte == 92 && closing + 1 < text.len() {
+            closing = closing + 2
+            continue
+        }
+        if byte == 36 && (width == 1 || (closing + 1 < text.len() && text.byte(closing + 1) == 36)) { break }
+        closing = closing + 1
+    }
+    if closing == text.len() || closing == opening { return .None }
+    let end = closing + width
+    if width == 1 && (html_space(text.byte(closing - 1)) || (end < text.len() && math_digit(text.byte(end)))) {
+        return .None
+    }
+    let source = text[opening..closing].trim()
+    if source.is_empty() { return .None }
+    .Some(MathFormula { source, display: width == 2, end })
+}
+
+fn mathml_formula(formula: MathFormula) -> Option<str> {
+    if formula.source.len() > 8192 { return .None }
+    let state = MathCursor { display: formula.display }
+    let math = math_sequence(formula.source, mut state, .End, 0)?
+    let mode = if formula.display { "block" } else { "inline" }
+    let annotation = html_escape(formula.source)
+    .Some("<math display=\"$mode\" xmlns=\"http://www.w3.org/1998/Math/MathML\"><semantics>$math<annotation encoding=\"application/x-tex\">$annotation</annotation></semantics></math>")
+}
+
+fn mathml_at(text: str, start: u64) -> Option<(str, u64)> {
+    let formula = math_formula_at(text, start)?
+    .Some((mathml_formula(formula)?, formula.end))
+}
+
+fn html_math_at(text: str, start: u64) -> Option<(str, u64)> {
+    let formula = math_formula_at(text, start)?
+    if mathml_formula(formula) is .Some(xml) { return .Some((xml.clone(), formula.end)) }
+    let mode = if formula.display { "display" } else { "inline" }
+    let marker = if formula.display { "$$$$" } else { "$$" }
+    let value = html_escape(formula.source)
+    .Some(("<span class=\"math $mode\">$marker$value$marker</span>", formula.end))
+}
+
+fn display_math_delimiter(line: str, start: u64, skip_codes: bool) -> u64 {
+    let i = start
+    while i < line.len() {
+        let byte = line.byte(i)
+        if byte == 92 && i + 1 < line.len() {
+            i = i + 2
+        } else if byte == 96 && skip_codes {
+            let count = fence_length(line[i..line.len()], 96)
+            let close = code_span_end(line, i + count, count)
+            i = if close == line.len() { i + count } else { close + count }
+        } else if byte == 36 && i + 1 < line.len() && line.byte(i + 1) == 36 {
+            return i
+        } else {
+            i = i + 1
+        }
+        while i < line.len() && !line.is_char_boundary(i) { i = i + 1 }
+    }
+    line.len()
+}
+
+fn multiline_display_end(lines: Vec<str>, start: u64) -> u64 {
+    let line = lines[start]
+    if !line.contains("$$$$") { return start }
+    let position: u64 = 0
+    loop {
+        let opening = display_math_delimiter(line, position, true)
+        if opening == line.len() { return start }
+        let closing = display_math_delimiter(line, opening + 2, false)
+        if closing == line.len() { break }
+        position = closing + 2
+    }
+    for i in start + 1..lines.len() {
+        let candidate = lines[i]
+        if candidate.trim().is_empty() { break }
+        if display_math_delimiter(candidate, 0, false) < candidate.len() { return i }
+    }
+    start
+}

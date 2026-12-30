@@ -1,0 +1,82 @@
+namespace blutdoc
+
+struct DocxExtractImage {
+    relationship: str,
+    part: str,
+    extension: str,
+    bytes: Vec<u8>,
+}
+
+fn docx_drawing_field(node: HtmlNode, element: str, attr: str) -> str {
+    if node.name == element {
+        let value = docx_read_attr(node, attr)
+        if !value.is_empty() { return value }
+    }
+    for child in node.children {
+        let value = docx_drawing_field(child, element, attr)
+        if !value.is_empty() { return value }
+    }
+    ""
+}
+
+fn docx_drawing_markup(node: HtmlNode, extracted: Map<str, str>) -> Option<str> {
+    let id = if node.name == "pict" { docx_drawing_field(node, "imagedata", "id") }
+        else { docx_drawing_field(node, "blip", "embed") }
+    let url = extracted.get(id) ?? ""
+    if url.is_empty() { return .None }
+    let alt = ""
+    docx_drawing_alt(node, mut alt)
+    let title = if node.name == "pict" { docx_drawing_field(node, "imagedata", "title") }
+        else { docx_drawing_field(node, "docpr", "title") }
+    .Some("![${html_literal(alt)}]${html_link_destination(url, title)}")
+}
+
+fn docx_embedded_ids(node: HtmlNode, mut seen: Set<str>, mut ids: Vec<str>) {
+    if node.name == "blip" || node.name == "imagedata" {
+        let id = docx_read_attr(node, if node.name == "blip" { "embed" } else { "id" })
+        if !id.is_empty() && seen.insert(id.clone()) { ids.push(move id) }
+    }
+    for child in node.children { docx_embedded_ids(child, mut seen, mut ids) }
+}
+
+fn read_docx_images(source: [u8], package: DocxReadPackage) -> Vec<DocxExtractImage> fails { UsageError } {
+    let ids: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    docx_embedded_ids(package.body, mut seen, mut ids)
+    let files: Vec<DocxExtractImage> = []
+    for id in ids {
+        let target = package.context.image_targets.get(id) ?? ""
+        if target.is_empty() { continue }
+        let part = docx_part_path(package.directory, target)?
+        let .Some(bytes) = read_zip_member(source, part)? else {
+            fail UsageError { message: "embedded DOCX image part '$part' is missing" }
+        }
+        for extension in ["png", "jpg", "gif"] {
+            if docx_image_size(bytes, extension) is .Some((width, height)) && width > 0 && height > 0 {
+                files.push(DocxExtractImage { relationship: id.clone(), extension: extension.clone(), part, bytes })
+                break
+            }
+        }
+    }
+    files
+}
+
+fn read_docx_with_media(source: [u8], mut metadata: Map<str, str>, destination: str) -> Vec<Block>
+    needs { std.sys.Fs } fails { UsageError, std.sys.IoError } {
+    let package = load_docx(source)?
+    let images = read_docx_images(source, package)?
+    if !images.is_empty() {
+        std.sys.Fs.make_dir_all(destination)?
+        let paths: Map<str, str> = Map.new()
+        for image in images {
+            let previous = paths.get(image.part) ?? ""
+            let path = if !previous.is_empty() { move previous } else {
+                let written = save_media_file(destination, paths.len() + 1, image.extension, image.bytes)?
+                paths.insert(image.part.clone(), written.clone())
+                move written
+            }
+            package.context.extracted.insert(image.relationship.clone(), move path)
+        }
+    }
+    convert_docx(mut package, mut metadata)
+}

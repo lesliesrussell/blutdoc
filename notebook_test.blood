@@ -1,0 +1,62 @@
+namespace blutdoc
+
+fn notebook_test_source() -> str {
+    r#"{
+      "nbformat":4,"nbformat_minor":5,
+      "metadata":{"kernelspec":{"language":"julia","name":"julia","display_name":"Julia"}},
+      "cells":[
+        {"cell_type":"markdown","id":"intro","source":["\u0023 Notebook\n","\n","A **note**.\n"],"metadata":{"tags":["intro"]}},
+        {"cell_type":"code","id":"code","source":"1 + 2\n","execution_count":2,"metadata":{},"outputs":[
+          {"output_type":"stream","name":"stdout","text":["working\n"]},
+          {"output_type":"execute_result","execution_count":2,"metadata":{},"data":{"text/plain":["3"],"text/html":["<b>3</b>"]}}
+        ]},
+        {"cell_type":"raw","id":"raw","metadata":{"raw_mimetype":"text/latex"},"source":"\\textbf{Raw}"}
+      ]
+    }"#
+}
+
+test "notebook reads Markdown and preserves code and stream newlines" {
+    let metadata: Map<str, str> = Map.new()
+    let blocks = read_notebook(notebook_test_source(), mut metadata)?
+    let html = write_document(blocks, .Html, true)
+    assert html == "<div id=\"intro\" class=\"cell markdown\" data-tags=\"[&quot;intro&quot;]\">\n<h1 id=\"notebook\">Notebook</h1>\n<p>A <strong>note</strong>.</p>\n</div>\n<div id=\"code\" class=\"cell code\" data-execution_count=\"2\">\n<pre class=\"julia\"><code>1 + 2\n</code></pre>\n<div class=\"output stream stdout\">\n<pre><code>working\n</code></pre>\n</div>\n<div class=\"output execute_result\" data-execution_count=\"2\">\n<b>3</b>\n</div>\n</div>\n<div id=\"raw\" class=\"cell raw\" data-raw_mimetype=\"text/latex\">\n\n</div>\n"
+}
+
+test "notebook output mode selects rich and textual projections" {
+    let metadata: Map<str, str> = Map.new()
+    let source = notebook_test_source()
+    let none = read_notebook_with_output(source, mut metadata, "none", true)?
+    let none_html = write_document(none, .Html, true)
+    assert !none_html.contains("working")
+    assert none_html.contains("<div class=\"output stream stdout\">\n\n</div>")
+    let all = read_notebook_with_output(source, mut metadata, "all", true)?
+    assert write_document(all, .Html, true).contains("<b>3</b>\n<pre><code>3</code></pre>")
+    let plain = read_notebook_with_output(source, mut metadata, "best", false)?
+    assert write_document(plain, .Plain, true).contains("    3\n")
+}
+
+test "notebook preserves kernel and cell records in a round trip" {
+    let metadata: Map<str, str> = Map.new()
+    let blocks = read_notebook(notebook_test_source(), mut metadata)?
+    let encoded = std.json.Value.parse(write_notebook(blocks, true, metadata))?
+    assert notebook_field(encoded, "nbformat").as_u64() == .Some(4)
+    assert notebook_language(notebook_field(encoded, "metadata")) == "julia"
+    let cells = notebook_field(encoded, "cells")
+    assert cells.len() == 3
+    let code = cells.at(1)?
+    assert notebook_string(code, "id") == "code"
+    assert notebook_text(notebook_field(code, "source"), false) == "1 + 2\n"
+    assert notebook_field(code, "outputs").len() == 2
+    assert notebook_text(notebook_field(cells.at(2)?, "source"), false) == "\\textbf{Raw}"
+}
+
+test "notebook writes a Markdown document as a single cell" {
+    let metadata: Map<str, str> = Map.new()
+    let blocks = read_document("# Notes\n\nHere is **bold**.\n", true)
+    let encoded = std.json.Value.parse(write_notebook(blocks, true, metadata))?
+    let cells = notebook_field(encoded, "cells")
+    assert cells.len() == 1
+    let cell = cells.at(0)?
+    assert notebook_string(cell, "cell_type") == "markdown"
+    assert notebook_text(notebook_field(cell, "source"), false) == "# Notes\n\nHere is **bold**."
+}

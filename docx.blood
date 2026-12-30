@@ -1,0 +1,410 @@
+namespace blutdoc
+
+struct DocxRun {
+    bold: bool = false,
+    italic: bool = false,
+    strike: bool = false,
+    code: bool = false,
+    link: bool = false,
+}
+
+struct DocxParagraph {
+    style: str = "",
+    align: str = "",
+    indent: u64 = 0,
+    num_id: u64 = 0,
+    depth: u64 = 0,
+    border: bool = false,
+}
+
+struct DocxNumbering {
+    ordered: bool,
+    paren: bool,
+    start: u64,
+    depth: u64,
+}
+
+struct DocxState {
+    links: Map<str, u64> = Map.new(),
+    bookmarks: Map<str, u64> = Map.new(),
+    emitted_bookmarks: Set<u64> = Set.new(),
+    numbering: Vec<DocxNumbering> = [],
+    media: Map<str, DocxMedia> = Map.new(),
+    drawing_id: u64 = 0,
+}
+
+fn docx_xml(text: str) -> str {
+    let cleaned = ""
+    for scalar in text.chars() {
+        if scalar >= 32 && scalar != 65534 && scalar != 65535 || scalar == 9 || scalar == 10 || scalar == 13 {
+            cleaned.push(std.text.from_scalar(scalar))
+        } else {
+            cleaned.push("�")
+        }
+    }
+    html_escape(cleaned)
+}
+
+fn docx_run(text: str, style: DocxRun, mut out: str) {
+    if text.is_empty() { return }
+    out.push("<w:r>")
+    if style.bold || style.italic || style.strike || style.code || style.link {
+        out.push("<w:rPr>")
+        if style.code { out.push("<w:rStyle w:val=\"VerbatimChar\"/>") }
+        else if style.link { out.push("<w:rStyle w:val=\"Hyperlink\"/>") }
+        if style.bold { out.push("<w:b/>") }
+        if style.italic { out.push("<w:i/>") }
+        if style.strike { out.push("<w:strike/>") }
+        out.push("</w:rPr>")
+    }
+    let start: u64 = 0
+    for i in 0..text.len() {
+        if text.byte(i) == 9 || text.byte(i) == 10 {
+            if i > start { out.push("<w:t xml:space=\"preserve\">${docx_xml(text[start..i])}</w:t>") }
+            out.push(if text.byte(i) == 9 { "<w:tab/>" } else { "<w:br/>" })
+            start = i + 1
+        }
+    }
+    if start < text.len() {
+        out.push("<w:t xml:space=\"preserve\">${docx_xml(text[start..text.len()])}</w:t>")
+    }
+    out.push("</w:r>")
+}
+
+fn docx_inline_nodes(cursor: std.json.Cursor, style: DocxRun, mut out: str, mut state: DocxState) fails { std.json.Bad } {
+    let nodes = cursor
+    while nodes.next_elem()? is .Some(node) {
+        let tag = node.field("t")?.as_str()?
+        match tag {
+            "Str" => docx_run(node.field("c")?.as_str()?, style, mut out),
+            "Space" | "SoftBreak" => docx_run(" ", style, mut out),
+            "LineBreak" => out.push("<w:r><w:br/></w:r>"),
+            "Strong" | "Emph" | "Strikeout" => {
+                let nested = style
+                if tag == "Strong" { nested.bold = true }
+                if tag == "Emph" { nested.italic = true }
+                if tag == "Strikeout" { nested.strike = true }
+                docx_inline_nodes(node.field("c")?, nested, mut out, mut state)?
+            },
+            "Code" => {
+                let nested = style
+                nested.code = true
+                docx_run(node.field("c")?.index(1)?.as_str()?, nested, mut out)
+            },
+            "Link" | "Image" => {
+                let content = node.field("c")?
+                let label = content.index(1)?
+                let target = content.index(2)?
+                let url = target.index(0)?.as_str()?
+                let title = target.index(1)?.as_str()?
+                if tag == "Image" {
+                    if state.media.get_view(url) is .Some(image) {
+                        let plain = pandoc_inline_source(label) ?? ""
+                        let alt = inline_text(plain, false, 0)
+                        docx_drawing(image, state.drawing_id + 1, alt, title, mut out)
+                        state.drawing_id = state.drawing_id + 1
+                    } else { docx_inline_nodes(label, style, mut out, mut state)? }
+                } else {
+                    let attribute = ""
+                    if url.starts_with("#") {
+                        let anchor = url[1..url.len()].clone()
+                        if state.bookmarks.lookup(anchor) is .Some(id) {
+                            attribute = "w:anchor=\"B$id\""
+                        }
+                    } else if !url.is_empty() {
+                        let id = state.links.get(url) ?? 0
+                        if id == 0 {
+                            id = state.links.len() + 1
+                            state.links.insert(url.clone(), id)
+                        }
+                        attribute = "r:id=\"link$id\""
+                    }
+                    if attribute.is_empty() {
+                        docx_inline_nodes(label, style, mut out, mut state)?
+                    } else {
+                        let tooltip = if title.is_empty() { "" } else { " w:tooltip=\"${docx_xml(title)}\"" }
+                        out.push("<w:hyperlink $attribute$tooltip>")
+                        let nested = style
+                        nested.link = true
+                        docx_inline_nodes(label, nested, mut out, mut state)?
+                        out.push("</w:hyperlink>")
+                    }
+                }
+            },
+            _ => (),
+        }
+    }
+}
+
+fn docx_para(text: str, markdown: bool, options: DocxParagraph, bookmark: u64, mut out: str, mut state: DocxState) fails { UsageError } {
+    out.push("<w:p>")
+    if !options.style.is_empty() || !options.align.is_empty() || options.indent > 0 || options.num_id > 0 || options.border {
+        out.push("<w:pPr>")
+        if !options.style.is_empty() { out.push("<w:pStyle w:val=\"${options.style}\"/>") }
+        if options.num_id > 0 {
+            out.push("<w:numPr><w:ilvl w:val=\"${options.depth}\"/><w:numId w:val=\"${options.num_id}\"/></w:numPr>")
+        }
+        if options.border { out.push("<w:pBdr><w:bottom w:val=\"single\" w:sz=\"6\" w:space=\"4\" w:color=\"808080\"/></w:pBdr>") }
+        if options.indent > 0 { out.push("<w:ind w:left=\"${options.indent}\" w:firstLine=\"0\"/>") }
+        if !options.align.is_empty() { out.push("<w:jc w:val=\"${options.align}\"/>") }
+        out.push("</w:pPr>")
+    }
+    if bookmark > 0 { out.push("<w:bookmarkStart w:id=\"$bookmark\" w:name=\"B$bookmark\"/>") }
+    if !text.is_empty() {
+        if !markdown {
+            docx_run(text, DocxRun {}, mut out)
+        } else {
+            let inline = std.bytes.Bytes.new()
+            json_inlines(mut inline, text, true, 0)
+            try {
+                docx_inline_nodes(std.json.Cursor.new(inline.view_of()), DocxRun {}, mut out, mut state)?
+            } catch {
+                _ => fail UsageError { message: "could not serialize DOCX inline content" },
+            }
+        }
+    }
+    if bookmark > 0 { out.push("<w:bookmarkEnd w:id=\"$bookmark\"/>") }
+    out.push("</w:p>")
+}
+
+fn docx_collect_bookmarks(blocks: Vec<Block>, mut bookmarks: Map<str, u64>) {
+    for block in blocks {
+        if block.kind == .Heading && !block.identifier.is_empty() && !bookmarks.contains(block.identifier) {
+            let id = bookmarks.len() + 1
+            bookmarks.insert(block.identifier.clone(), id)
+        }
+        docx_collect_bookmarks(block.children, mut bookmarks)
+        for item in block.items { docx_collect_bookmarks(item, mut bookmarks) }
+    }
+}
+
+fn docx_list(block: Block, markdown: bool, depth: u64, indent: u64, mut out: str, mut state: DocxState) fails { UsageError } {
+    let level = std.num.min(depth, 8)
+    let ordered = block.kind == .OrderedList
+    state.numbering.push(DocxNumbering { ordered, paren: block.info == "OneParen", start: if ordered { block.level } else { 1 }, depth: level })
+    let id = state.numbering.len()
+    let body_indent = 720 * (level + 1)
+    for item in block.items {
+        let numbered = DocxParagraph { num_id: id, depth: level, style: if block.loose { "FirstParagraph" } else { "Compact" } }
+        let starts_with_paragraph = !item.is_empty() && (item[0].kind == .Paragraph || item[0].kind == .Heading)
+        if !starts_with_paragraph { docx_para("", false, numbered, 0, mut out, mut state)? }
+        for i in 0..item.len() {
+            let paragraph = if i == 0 && starts_with_paragraph { numbered }
+                else { DocxParagraph { indent: indent + body_indent, style: "BodyText" } }
+            docx_block(item[i], markdown, depth + 1, paragraph, mut out, mut state)?
+        }
+    }
+}
+
+fn docx_table(block: Block, markdown: bool, mut out: str, mut state: DocxState) fails { UsageError } {
+    let columns = block.align.len()
+    if columns == 0 || block.rows.is_empty() { return }
+    let width = std.num.max(1, 9360 / columns)
+    out.push("<w:tbl><w:tblPr><w:tblW w:w=\"0\" w:type=\"auto\"/><w:tblBorders>")
+    for edge in ["top", "left", "bottom", "right", "insideH", "insideV"] {
+        out.push("<w:$edge w:val=\"single\" w:sz=\"4\" w:color=\"A0A0A0\"/>")
+    }
+    out.push("</w:tblBorders></w:tblPr><w:tblGrid>")
+    for _ in 0..columns { out.push("<w:gridCol w:w=\"$width\"/>") }
+    out.push("</w:tblGrid>")
+    let first: u64 = if block.table_header { 0 } else { 1 }
+    for i in first..block.rows.len() {
+        let header = i == 0 && block.table_header
+        out.push("<w:tr>")
+        if header { out.push("<w:trPr><w:tblHeader/></w:trPr>") }
+        let row = block.rows[i]
+        for j in 0..columns {
+            out.push("<w:tc><w:tcPr><w:tcW w:w=\"$width\" w:type=\"dxa\"/>")
+            if header { out.push("<w:shd w:val=\"clear\" w:fill=\"E6EDF4\"/>") }
+            out.push("</w:tcPr>")
+            let cell = if j < row.len() { row[j].clone() } else { "" }
+            let align = match block.align[j] {
+                .Default => "",
+                .Left => "left",
+                .Center => "center",
+                .Right => "right",
+            }
+            let options = DocxParagraph { align, style: if header { "TableHeading" } else { "" } }
+            docx_para(cell, markdown, options, 0, mut out, mut state)?
+            out.push("</w:tc>")
+        }
+        out.push("</w:tr>")
+    }
+    out.push("</w:tbl>")
+}
+
+fn docx_block(block: Block, markdown: bool, depth: u64, paragraph: DocxParagraph, mut out: str, mut state: DocxState) fails { UsageError } {
+    let options = paragraph
+    match block.kind {
+        .RawHtml => { for child in block.children { docx_block(child, markdown, depth, paragraph, mut out, mut state)? } },
+        .Paragraph => {
+            let text = std.text.join(block.lines, if markdown { "\n" } else { " " })
+            if markdown && !block.html_origin && text.starts_with("![") {
+                if link_target(text, 1) is .Some(target) {
+                    if target.end == text.len() && !target.label.is_empty() && state.media.contains(html_entities(target.url)) {
+                        options.style = "CaptionedFigure"
+                        docx_para(text, true, options, 0, mut out, mut state)?
+                        docx_para(target.label, true, DocxParagraph { style: "ImageCaption" }, 0, mut out, mut state)?
+                        return
+                    }
+                }
+            }
+            docx_para(text, markdown, options, 0, mut out, mut state)?
+        },
+        .Heading => {
+            options.style = "Heading${block.level}"
+            let bookmark = state.bookmarks.get(block.identifier) ?? 0
+            if bookmark > 0 && !state.emitted_bookmarks.insert(bookmark) { bookmark = 0 }
+            docx_para(std.text.join(block.lines, " "), markdown, options, bookmark, mut out, mut state)?
+        },
+        .Code => {
+            options.style = "SourceCode"
+            docx_para(std.text.join(block.lines, "\n"), false, options, 0, mut out, mut state)?
+        },
+        .Rule => {
+            options.border = true
+            docx_para("", false, options, 0, mut out, mut state)?
+        },
+        .BulletList | .OrderedList => docx_list(block, markdown, depth, options.indent, mut out, mut state)?,
+        .Quote => {
+            options.style = "BlockText"
+            for child in block.children { docx_block(child, markdown, depth, options, mut out, mut state)? }
+        },
+        .Table => docx_table(block, markdown, mut out, mut state)?,
+        .Figure => {
+            if !block.children.is_empty() {
+                let image = std.text.join(block.lines, " ")
+                let alt = if image.starts_with("![") {
+                    if link_target(image, 1) is .Some(target) { inline_text(target.label, false, 0) } else { "" }
+                } else { "" }
+                let same_caption = block.children.len() == 1 && block.children[0].kind == .Paragraph &&
+                    inline_text(std.text.join(block.children[0].lines, " "), false, 0) == alt
+                let embedded = if image.starts_with("![") {
+                    if link_target(image, 1) is .Some(target) { state.media.contains(html_entities(target.url)) } else { false }
+                } else { false }
+                if embedded { options.style = "CaptionedFigure" }
+                if embedded || !same_caption { docx_para(image, markdown, options, 0, mut out, mut state)? }
+                options.style = if embedded { "ImageCaption" } else { "Caption" }
+                for child in block.children { docx_block(child, markdown, depth, options, mut out, mut state)? }
+            } else {
+                docx_para(std.text.join(block.lines, " "), markdown, options, 0, mut out, mut state)?
+            }
+        },
+    }
+}
+
+fn docx_numbering(numberings: Vec<DocxNumbering>) -> str {
+    let xml = "<w:numbering xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\">"
+    for index in 0..3 {
+        let format = if index == 0 { "bullet" } else { "decimal" }
+        xml.push("<w:abstractNum w:abstractNumId=\"$index\"><w:multiLevelType w:val=\"multilevel\"/>")
+        for level in 0..9 {
+            let suffix = if index == 2 { ")" } else { "." }
+            let marker = if index == 0 { "•" } else { "%${level + 1}$suffix" }
+            let left = 720 * (level + 1)
+            xml.push("<w:lvl w:ilvl=\"$level\"><w:start w:val=\"1\"/><w:numFmt w:val=\"$format\"/><w:lvlText w:val=\"$marker\"/><w:lvlJc w:val=\"left\"/><w:pPr><w:tabs><w:tab w:val=\"num\" w:pos=\"$left\"/></w:tabs><w:ind w:left=\"$left\" w:hanging=\"360\"/></w:pPr></w:lvl>")
+        }
+        xml.push("</w:abstractNum>")
+    }
+    for i in 0..numberings.len() {
+        let numbering = numberings[i]
+        let abstract_id: u64 = if !numbering.ordered { 0 } else if numbering.paren { 2 } else { 1 }
+        xml.push("<w:num w:numId=\"${i + 1}\"><w:abstractNumId w:val=\"$abstract_id\"/>")
+        if numbering.ordered {
+            xml.push("<w:lvlOverride w:ilvl=\"${numbering.depth}\"><w:startOverride w:val=\"${numbering.start}\"/></w:lvlOverride>")
+        }
+        xml.push("</w:num>")
+    }
+    xml.push("</w:numbering>")
+    xml
+}
+
+fn docx_styles() -> str {
+    let xml = "<w:styles xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"><w:docDefaults><w:rPrDefault><w:rPr><w:rFonts w:ascii=\"Calibri\" w:hAnsi=\"Calibri\"/><w:sz w:val=\"22\"/></w:rPr></w:rPrDefault><w:pPrDefault><w:pPr><w:spacing w:after=\"120\" w:line=\"276\" w:lineRule=\"auto\"/></w:pPr></w:pPrDefault></w:docDefaults><w:style w:type=\"paragraph\" w:default=\"1\" w:styleId=\"Normal\"><w:name w:val=\"Normal\"/></w:style>"
+    for level in 1..7 {
+        let size = 34 - 2 * level
+        xml.push("<w:style w:type=\"paragraph\" w:styleId=\"Heading$level\"><w:name w:val=\"heading $level\"/><w:basedOn w:val=\"Normal\"/><w:next w:val=\"Normal\"/><w:qFormat/><w:pPr><w:keepNext/><w:keepLines/><w:spacing w:before=\"240\" w:after=\"120\"/><w:outlineLvl w:val=\"${level - 1}\"/></w:pPr><w:rPr><w:b/><w:color w:val=\"244061\"/><w:sz w:val=\"$size\"/></w:rPr></w:style>")
+    }
+    xml.push("<w:style w:type=\"paragraph\" w:styleId=\"Title\"><w:name w:val=\"Title\"/><w:basedOn w:val=\"Normal\"/><w:pPr><w:keepNext/></w:pPr><w:rPr><w:sz w:val=\"48\"/></w:rPr></w:style>")
+    xml.push("<w:style w:type=\"paragraph\" w:styleId=\"Author\"><w:name w:val=\"Author\"/><w:basedOn w:val=\"Normal\"/></w:style>")
+    xml.push("<w:style w:type=\"paragraph\" w:styleId=\"Date\"><w:name w:val=\"Date\"/><w:basedOn w:val=\"Normal\"/></w:style>")
+    xml.push("<w:style w:type=\"paragraph\" w:styleId=\"BlockText\"><w:name w:val=\"Block Text\"/><w:basedOn w:val=\"Normal\"/><w:pPr><w:ind w:left=\"360\"/></w:pPr></w:style>")
+    xml.push("<w:style w:type=\"paragraph\" w:styleId=\"Caption\"><w:name w:val=\"Caption\"/><w:basedOn w:val=\"Normal\"/><w:rPr><w:i/></w:rPr></w:style>")
+    xml.push("<w:style w:type=\"paragraph\" w:styleId=\"TableHeading\"><w:name w:val=\"Table Heading\"/><w:basedOn w:val=\"Normal\"/><w:rPr><w:b/></w:rPr></w:style>")
+    xml.push("<w:style w:type=\"paragraph\" w:styleId=\"SourceCode\"><w:name w:val=\"Source Code\"/><w:basedOn w:val=\"Normal\"/><w:pPr><w:spacing w:after=\"0\"/></w:pPr><w:rPr><w:rFonts w:ascii=\"Consolas\" w:hAnsi=\"Consolas\"/></w:rPr></w:style>")
+    xml.push("<w:style w:type=\"character\" w:styleId=\"VerbatimChar\"><w:name w:val=\"Verbatim Char\"/><w:rPr><w:rFonts w:ascii=\"Consolas\" w:hAnsi=\"Consolas\"/></w:rPr></w:style>")
+    xml.push("<w:style w:type=\"character\" w:styleId=\"Hyperlink\"><w:name w:val=\"Hyperlink\"/><w:rPr><w:color w:val=\"0563C1\"/><w:u w:val=\"single\"/></w:rPr></w:style>")
+    xml.push("<w:style w:type=\"paragraph\" w:styleId=\"Compact\"><w:name w:val=\"Compact\"/><w:basedOn w:val=\"Normal\"/><w:pPr><w:spacing w:after=\"0\"/></w:pPr></w:style>")
+    xml.push("<w:style w:type=\"paragraph\" w:styleId=\"FirstParagraph\"><w:name w:val=\"First Paragraph\"/><w:basedOn w:val=\"Normal\"/></w:style>")
+    xml.push("<w:style w:type=\"paragraph\" w:styleId=\"BodyText\"><w:name w:val=\"Body Text\"/><w:basedOn w:val=\"Normal\"/></w:style>")
+    xml.push("<w:style w:type=\"paragraph\" w:styleId=\"CaptionedFigure\"><w:name w:val=\"Captioned Figure\"/><w:basedOn w:val=\"Normal\"/><w:pPr><w:keepNext/><w:jc w:val=\"center\"/></w:pPr></w:style>")
+    xml.push("<w:style w:type=\"paragraph\" w:styleId=\"ImageCaption\"><w:name w:val=\"Image Caption\"/><w:basedOn w:val=\"Caption\"/><w:pPr><w:jc w:val=\"center\"/></w:pPr></w:style>")
+    xml.push("</w:styles>")
+    xml
+}
+
+fn docx_package_media(blocks: Vec<Block>, markdown: bool, metadata: Map<str, str>, move media: Map<str, DocxMedia>) -> Vec<ZipEntry> fails { UsageError } {
+    let identified = blocks.clone()
+    let ids: Set<str> = Set.new()
+    assign_heading_ids(mut identified, mut ids)
+    let state = DocxState { media: move media }
+    docx_collect_bookmarks(identified, mut state.bookmarks)
+    let document = "<w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\" xmlns:wp=\"http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing\" xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" xmlns:pic=\"http://schemas.openxmlformats.org/drawingml/2006/picture\"><w:body>"
+    for field in ["title", "author", "date"] {
+        let value = metadata.get(field) ?? ""
+        let style = match field { "title" => "Title", "author" => "Author", _ => "Date" }
+        if !value.is_empty() { docx_para(value, markdown, DocxParagraph { style }, 0, mut document, mut state)? }
+    }
+    for block in identified { docx_block(block, markdown, 0, DocxParagraph {}, mut document, mut state)? }
+    document.push("<w:sectPr><w:pgSz w:w=\"12240\" w:h=\"15840\"/><w:pgMar w:top=\"1440\" w:right=\"1440\" w:bottom=\"1440\" w:left=\"1440\" w:header=\"720\" w:footer=\"720\" w:gutter=\"0\"/></w:sectPr></w:body></w:document>")
+
+    let rel_prefix = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+    let package_rels = "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"document\" Type=\"$rel_prefix/officeDocument\" Target=\"word/document.xml\"/><Relationship Id=\"core\" Type=\"http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties\" Target=\"docProps/core.xml\"/></Relationships>"
+    let word_rels = "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"styles\" Type=\"$rel_prefix/styles\" Target=\"styles.xml\"/><Relationship Id=\"numbering\" Type=\"$rel_prefix/numbering\" Target=\"numbering.xml\"/>"
+    for link in state.links.keys_view() {
+        let id = state.links.get(link) ?? 0
+        word_rels.push("<Relationship Id=\"link$id\" Type=\"$rel_prefix/hyperlink\" Target=\"${docx_xml(link)}\" TargetMode=\"External\"/>")
+    }
+    let media_types = ""
+    let media_extensions: Set<str> = Set.new()
+    let payloads: Vec<ZipEntry> = []
+    for url in state.media.keys_view() {
+        if state.media.get_view(url) is .Some(image) {
+            let name = "image-${image.id}.${image.extension}"
+            word_rels.push("<Relationship Id=\"image${image.id}\" Type=\"$rel_prefix/image\" Target=\"media/$name\"/>")
+            if media_extensions.insert(image.extension.clone()) {
+                media_types.push("<Default Extension=\"${image.extension}\" ContentType=\"${image.mime}\"/>")
+            }
+            payloads.push(ZipEntry { name: "word/media/$name", bytes: image.bytes.clone() })
+        }
+    }
+    word_rels.push("</Relationships>")
+    let core = "<cp:coreProperties xmlns:cp=\"http://schemas.openxmlformats.org/package/2006/metadata/core-properties\" xmlns:dc=\"http://purl.org/dc/elements/1.1/\">"
+    for field in ["title", "author", "subject", "description", "lang"] {
+        let value = metadata.get(field) ?? ""
+        let tag = match field { "author" => "creator", "lang" => "language", _ => field.clone() }
+        if !value.is_empty() { core.push("<dc:$tag>${docx_xml(inline_text(value, false, 0))}</dc:$tag>") }
+    }
+    core.push("</cp:coreProperties>")
+    let types = "<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"xml\" ContentType=\"application/xml\"/>$media_types<Override PartName=\"/word/document.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml\"/><Override PartName=\"/word/styles.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml\"/><Override PartName=\"/word/numbering.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.numbering+xml\"/><Override PartName=\"/docProps/core.xml\" ContentType=\"application/vnd.openxmlformats-package.core-properties+xml\"/></Types>"
+    let entries: Vec<ZipEntry> = [
+        zip_text("[Content_Types].xml", types),
+        zip_text("_rels/.rels", package_rels),
+        zip_text("word/document.xml", document),
+        zip_text("word/_rels/document.xml.rels", word_rels),
+        zip_text("word/styles.xml", docx_styles()),
+        zip_text("word/numbering.xml", docx_numbering(state.numbering)),
+        zip_text("docProps/core.xml", core),
+    ]
+    for payload in move payloads { entries.push(move payload) }
+    entries
+}
+
+fn docx_package(blocks: Vec<Block>, markdown: bool, metadata: Map<str, str>) -> Vec<ZipEntry> fails { UsageError } {
+    let media: Map<str, DocxMedia> = Map.new()
+    docx_package_media(blocks, markdown, metadata, move media)?
+}
+
+fn write_docx(blocks: Vec<Block>, markdown: bool, metadata: Map<str, str>) -> Vec<u8> fails { UsageError } {
+    write_zip(docx_package(blocks, markdown, metadata)?)?
+}

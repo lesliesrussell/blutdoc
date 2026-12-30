@@ -1,0 +1,87 @@
+%PDF-1.4
+1 0 obj
+<< /Type /Catalog /Pages 2 0 R >>
+endobj
+2 0 obj
+<< /Type /Pages /Count 2 /Kids [4 0 R 6 0 R ] >>
+endobj
+3 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Courier /Encoding /WinAnsiEncoding >>
+endobj
+4 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents 5 0 R >>
+endobj
+5 0 obj
+<< /Length 3464 >>
+stream
+BT /F1 18 Tf 54 738 Td (blutdoc) Tj ET
+BT /F1 10 Tf 54 707 Td (An independent document converter written in Blood. The implementation uses the ) Tj ET
+BT /F1 10 Tf 54 692 Td (Pandoc user guide and the Pandoc executable as compatibility references. The ) Tj ET
+BT /F1 10 Tf 54 677 Td (converter itself runs without Pandoc or an external document engine.) Tj ET
+BT /F1 14 Tf 54 654 Td (Build and run) Tj ET
+BT /F1 10 Tf 54 627 Td (Tested with Blood 0.0.23. Run just to list recipes.) Tj ET
+BT /F1 10 Tf 54 604 Td (    just verify) Tj ET
+BT /F1 10 Tf 54 589 Td (    just run -f markdown -t html -o page.html notes.md) Tj ET
+BT /F1 10 Tf 54 574 Td (    just run -s -o combined.html intro.md chapter.md) Tj ET
+BT /F1 10 Tf 54 559 Td (    just run -o notes.docx notes.md) Tj ET
+BT /F1 10 Tf 54 544 Td (    just run -o notes.epub notes.md) Tj ET
+BT /F1 10 Tf 54 529 Td (    just run --citeproc --bibliography references.bib paper.md) Tj ET
+BT /F1 10 Tf 54 514 Td (    just pdf README.md output/pdf/README.pdf) Tj ET
+BT /F1 10 Tf 54 491 Td (The CLI reads stdin when no files are supplied and writes stdout when no output ) Tj ET
+BT /F1 10 Tf 54 476 Td (path is supplied. Use - to name either stream explicitly. File extensions select ) Tj ET
+BT /F1 10 Tf 54 461 Td (the format when recognized. Markdown is the default input and HTML is the default ) Tj ET
+BT /F1 10 Tf 54 446 Td (output. Use --wrap=none for unwrapped output.) Tj ET
+BT /F1 14 Tf 54 423 Td (Formats) Tj ET
+BT /F1 10 Tf 54 396 Td (Run just run --list-input-formats or just run --list-output-formats for the current ) Tj ET
+BT /F1 10 Tf 54 381 Td (list. Readers and writers cover Markdown, CommonMark, GFM, CommonMark X, HTML, ) Tj ET
+BT /F1 10 Tf 54 366 Td (DOCX, EPUB, ODT, Jupyter notebooks, Pandoc JSON, LaTeX, Org, reStructuredText, ) Tj ET
+BT /F1 10 Tf 54 351 Td (BibTeX, BibLaTeX, and CSL JSON. CSV, TSV, and RIS have readers. PDF, Typst, man, ) Tj ET
+BT /F1 10 Tf 54 336 Td (and RTF have writers.) Tj ET
+BT /F1 10 Tf 54 313 Td (The Markdown parser handles nested lists and quotes, heading and code attributes, ) Tj ET
+BT /F1 10 Tf 54 298 Td (pipe tables and captions, figures, raw HTML, reference links, and footnotes in ) Tj ET
+BT /F1 10 Tf 54 283 Td (selected writers. HTML output supports numbered sections, a table of contents, ) Tj ET
+BT /F1 10 Tf 54 268 Td (local resource embedding, native MathML for common TeX expressions, and JSON and ) Tj ET
+BT /F1 10 Tf 54 253 Td (Bash syntax highlighting. Standalone HTML templates support variables, ) Tj ET
+BT /F1 10 Tf 54 238 Td (conditionals, and list loops.) Tj ET
+BT /F1 10 Tf 54 215 Td (The citation processor renders author-date citations or supported in-text CSL ) Tj ET
+BT /F1 10 Tf 54 200 Td (layouts in HTML, plain text, and PDF. It reads BibTeX, BibLaTeX, RIS, and CSL JSON ) Tj ET
+BT /F1 10 Tf 54 185 Td (bibliographies and supports citation warnings and JSON warning logs.) Tj ET
+BT /F1 10 Tf 54 162 Td (DOCX, EPUB, and ODT packages are read and written in Blood. Use --extract-media=DIR ) Tj ET
+BT /F1 10 Tf 54 147 Td (for DOCX, EPUB, and ODT to save embedded images and update their references. The ) Tj ET
+BT /F1 10 Tf 54 132 Td (native PDF writer paginates monospaced text with printable ASCII, Latin-1, and ) Tj ET
+BT /F1 10 Tf 54 117 Td (common Windows-1252 punctuation.) Tj ET
+BT /F1 14 Tf 54 94 Td (Compatibility) Tj ET
+BT /F1 10 Tf 54 67 Td (Full Pandoc parity remains open. The compatibility audit tracks CLI and format ) Tj ET
+endstream
+endobj
+6 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents 7 0 R >>
+endobj
+7 0 obj
+<< /Length 710 >>
+stream
+BT /F1 10 Tf 54 738 Td (coverage, fixture results, and remaining work. Each format supports a subset of the ) Tj ET
+BT /F1 10 Tf 54 723 Td (specification. Standalone templates, typography, and binary document layout can ) Tj ET
+BT /F1 10 Tf 54 708 Td (differ from Pandoc.) Tj ET
+BT /F1 10 Tf 54 685 Td (    just parity) Tj ET
+BT /F1 10 Tf 54 670 Td (    just parity-audit) Tj ET
+BT /F1 10 Tf 54 647 Td (These optional checks require an installed Pandoc. just parity compares unwrapped ) Tj ET
+BT /F1 10 Tf 54 632 Td (HTML for the README or a specified Markdown file. just parity-audit compares CLI ) Tj ET
+BT /F1 10 Tf 54 617 Td (listings, text and JSON fixtures, and document archive interoperability.) Tj ET
+endstream
+endobj
+xref
+0 8
+0000000000 65535 f 
+0000000009 00000 n 
+0000000058 00000 n 
+0000000122 00000 n 
+0000000217 00000 n 
+0000000343 00000 n 
+0000003858 00000 n 
+0000003984 00000 n 
+trailer
+<< /Size 8 /Root 1 0 R >>
+startxref
+4744
+%%EOF

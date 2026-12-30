@@ -1,0 +1,370 @@
+namespace blutdoc
+
+fn latex_escape(text: str, url: bool) -> str {
+    let out = ""
+    let start: u64 = 0
+    for i in 0..text.len() {
+        let replacement = match text.byte(i) {
+            35 => "\\#",
+            36 => "\\$",
+            37 => "\\%",
+            38 => if url { "" } else { "\\&" },
+            60 => if url { "\\%3C" } else { "\\textless{}" },
+            62 => if url { "\\%3E" } else { "\\textgreater{}" },
+            92 => if url { "\\%5C" } else { "\\textbackslash{}" },
+            94 => if url { "\\%5E" } else { "\\^{}" },
+            95 => if url { "" } else { "\\_" },
+            96 => if url { "\\%60" } else { "\\textasciigrave{}" },
+            123 => if url { "\\%7B" } else { "\\{" },
+            124 => if url { "\\%7C" } else { "\\textbar{}" },
+            125 => if url { "\\%7D" } else { "\\}" },
+            126 => if url { "" } else { "\\textasciitilde{}" },
+            _ => "",
+        }
+        if !replacement.is_empty() {
+            out.push(text[start..i])
+            out.push(replacement)
+            start = i + 1
+        }
+    }
+    out.push(text[start..text.len()])
+    out
+}
+
+fn latex_url_entities(text: str) -> str {
+    let out = ""
+    let start: u64 = 0
+    let cursor: u64 = 0
+    while cursor < text.len() {
+        let ampersand = text.find_from("&", cursor) ?? text.len()
+        if ampersand == text.len() { break }
+        if entity_at(text, ampersand) is .Some((value, after)) {
+            out.push(text[start..ampersand])
+            out.push(value)
+            start = after
+            cursor = after
+        } else {
+            cursor = ampersand + 1
+        }
+    }
+    out.push(text[start..text.len()])
+    out
+}
+
+fn latex_image(target: LinkTarget) -> str {
+    let alt = latex_escape(inline_text(target.label, false, 0), false)
+    let url = latex_escape(latex_url_entities(target.url), true)
+    let options = if alt.is_empty() { "keepaspectratio" } else { "keepaspectratio,alt={$alt}" }
+    "\\pandocbounded{\\includegraphics[$options]{$url}}"
+}
+
+fn latex_link(target: LinkTarget, label: str) -> str {
+    if target.url.starts_with("#") && target.url.len() > 1 {
+        let anchor = target.url[1..target.url.len()]
+        let valid = true
+        for i in 0..anchor.len() {
+            let byte = anchor.byte(i)
+            if !((byte >= 48 && byte <= 57) || (byte >= 65 && byte <= 90) ||
+                (byte >= 97 && byte <= 122) || byte == 45 || byte == 46 || byte == 58 || byte == 95) {
+                valid = false
+                break
+            }
+        }
+        if valid { return "\\hyperref[$anchor]{$label}" }
+    }
+    let url = latex_escape(latex_url_entities(target.url), true)
+    "\\href{$url}{$label}"
+}
+
+fn latex_code(text: str) -> str {
+    let escaped = latex_escape(text.trim().replace("\n", " "), false).replace(" ", "\\ ")
+    let out = ""
+    let start: u64 = 0
+    for i in 1..escaped.len() {
+        if escaped.byte(i - 1) == 45 && escaped.byte(i) == 45 {
+            out.push(escaped[start..i])
+            out.push("\\/")
+            start = i
+        }
+    }
+    out.push(escaped[start..escaped.len()])
+    out
+}
+
+fn latex_inline(text: str, markdown: bool, depth: u64) -> str {
+    if !markdown || depth >= 32 { return latex_escape(text, false) }
+    let out = ""
+    let cursor: u64 = 0
+    let literal: u64 = 0
+    while cursor < text.len() {
+        let byte = text.byte(cursor)
+        let rendered = ""
+        let end = cursor
+        if byte == 10 {
+            end = cursor + 1
+            rendered = " "
+        } else if byte == 32 || byte == 92 {
+            let count = if byte == 32 { fence_length(text[cursor..text.len()], 32) } else { 1 }
+            if cursor + count < text.len() && text.byte(cursor + count) == 10 {
+                end = cursor + count + 1
+                rendered = if byte == 92 || count >= 2 { "\\\\\n" } else { " " }
+            } else if byte == 92 && cursor + 1 < text.len() {
+                let next = text.byte(cursor + 1)
+                if (next >= 33 && next <= 47) || (next >= 58 && next <= 64) ||
+                    (next >= 91 && next <= 96) || (next >= 123 && next <= 126) {
+                    end = cursor + 2
+                    rendered = latex_escape(text[cursor + 1..end], false)
+                }
+            }
+            if end == cursor {
+                cursor = cursor + count
+                continue
+            }
+        } else if byte == 38 {
+            if entity_at(text, cursor) is .Some((value, after)) {
+                rendered = latex_escape(value, false)
+                end = after
+            }
+        } else if byte == 91 || (byte == 33 && cursor + 1 < text.len() && text.byte(cursor + 1) == 91) {
+            let image = byte == 33
+            let opening = if image { cursor + 1 } else { cursor }
+            if link_target(text, opening) is .Some(target) {
+                end = target.end
+                rendered = if image { latex_image(target) } else {
+                    let label = latex_inline(target.label, true, depth + 1)
+                    latex_link(target, label)
+                }
+            }
+        } else if byte == 94 || byte == 126 {
+            let count = fence_length(text[cursor..text.len()], byte)
+            let start = cursor + count
+            if count == 1 || (byte == 126 && count == 2) {
+                let marker = text[cursor..start]
+                let close = text.find_from(marker, start) ?? text.len()
+                if close > start && close < text.len() {
+                    let value = text[start..close].clone()
+                    if count == 2 || (!value.contains(" ") && !value.contains("\n") && !value.contains("\t")) {
+                        let body = latex_inline(value, true, depth + 1)
+                        let command = if count == 2 { "st" } else if byte == 94 { "textsuperscript" } else { "textsubscript" }
+                        rendered = "\\$command{$body}"
+                        end = close + count
+                    }
+                }
+            }
+            if end == cursor {
+                cursor = start
+                continue
+            }
+        } else if byte == 42 || byte == 95 || byte == 96 {
+            let count = fence_length(text[cursor..text.len()], byte)
+            let start = cursor + count
+            if byte == 96 || count <= 3 {
+                let marker = text[cursor..start]
+                let close = if byte == 96 { code_span_end(text, start, count) } else { text.find_from(marker, start) ?? text.len() }
+                if close > start && close < text.len() {
+                    let value = text[start..close].clone()
+                    if byte == 96 {
+                        rendered = "\\texttt{${latex_code(value)}}"
+                        end = close + count
+                    } else if value.byte(0) != 32 && value.byte(value.len() - 1) != 32 {
+                        let body = latex_inline(value, true, depth + 1)
+                        rendered = match count {
+                            3 => "\\textbf{\\emph{$body}}",
+                            2 => "\\textbf{$body}",
+                            _ => "\\emph{$body}",
+                        }
+                        end = close + count
+                    }
+                }
+            }
+            if end == cursor {
+                cursor = start
+                continue
+            }
+        }
+        if end > cursor {
+            out.push(latex_escape(text[literal..cursor], false))
+            out.push(rendered)
+            cursor = end
+            literal = end
+        } else {
+            cursor = cursor + 1
+            while cursor < text.len() && !text.is_char_boundary(cursor) { cursor = cursor + 1 }
+        }
+    }
+    out.push(latex_escape(text[literal..text.len()], false))
+    out
+}
+
+fn latex_table_row(row: Vec<str>, columns: u64, markdown: bool, mut out: str) {
+    for column in 0..columns {
+        if column > 0 { out.push(" & ") }
+        if column < row.len() { out.push(latex_inline(row[column], markdown, 0)) }
+    }
+    out.push(" \\\\\n")
+}
+
+fn latex_table(block: Block, markdown: bool, mut out: str) {
+    let spec = ""
+    for align in block.align {
+        spec.push(match align {
+            .Center => "c",
+            .Right => "r",
+            _ => "l",
+        })
+    }
+    let caption = latex_inline(block.caption, markdown, 0)
+    if caption.is_empty() { out.push("{\\def\\LTcaptype{none} % do not increment counter\n") }
+    out.push("\\begin{longtable}[]{@{}$spec@{}}\n")
+    if !caption.is_empty() && !block.caption_below { out.push("\\caption{$caption}\\tabularnewline\n") }
+    out.push("\\toprule\\noalign{}\n")
+    if block.table_header && !block.rows.is_empty() { latex_table_row(block.rows[0], block.align.len(), markdown, mut out) }
+    if block.table_header { out.push("\\midrule\\noalign{}\n") }
+    if !caption.is_empty() && !block.caption_below {
+        out.push("\\endfirsthead\n\\toprule\\noalign{}\n")
+        if block.table_header && !block.rows.is_empty() { latex_table_row(block.rows[0], block.align.len(), markdown, mut out) }
+        if block.table_header { out.push("\\midrule\\noalign{}\n") }
+    }
+    out.push("\\endhead\n\\bottomrule\\noalign{}\n")
+    if !caption.is_empty() && block.caption_below { out.push("\\tabularnewline\n\\caption{$caption}\n") }
+    out.push("\\endlastfoot\n")
+    for i in 1..block.rows.len() { latex_table_row(block.rows[i], block.align.len(), markdown, mut out) }
+    out.push("\\end{longtable}\n")
+    if caption.is_empty() { out.push("}\n") }
+
+}
+
+fn latex_identifier(base: str, mut ids: Set<str>) -> str {
+    let identifier = base.clone()
+    let suffix: u64 = 1
+    while ids.contains(identifier) {
+        identifier = "$base-$suffix"
+        suffix = suffix + 1
+    }
+    let label = latex_escape(identifier, true)
+    let _ = ids.insert(move identifier)
+    label
+}
+
+fn latex_blocks(blocks: Vec<Block>, markdown: bool, list_depth: u64, division: u64, mut ids: Set<str>, mut out: str) {
+    let first = true
+    for block in blocks {
+        if !first { out.push("\n") }
+        first = false
+        let text = std.text.join(block.lines, if markdown { "\n" } else { " " })
+        match block.kind {
+            .RawHtml => { latex_blocks(block.children, markdown, list_depth, division, mut ids, mut out) },
+            .Paragraph => {
+                let figure = false
+                if markdown && !block.html_origin && text.starts_with("![") {
+                    if link_target(text, 1) is .Some(image) {
+                        if image.end == text.len() && !image.label.is_empty() {
+                            let caption = latex_inline(image.label, true, 0)
+                            let img = latex_image(image)
+                            let body = if block.figure_above { "\\caption{$caption}\n$img" }
+                                else { "$img\n\\caption{$caption}" }
+                            out.push("\\begin{figure}\n\\centering\n$body\n\\end{figure}\n")
+                            figure = true
+                        }
+                    }
+                }
+                if !figure { out.push("${latex_inline(text, markdown, 0)}\n") }
+            },
+            .Heading => {
+                let body = latex_inline(text, markdown, 0)
+                if block.level == 0 || block.level > 5 + division {
+                    out.push("$body\n")
+                } else {
+                    let plain = inline_text(text, false, 0)
+                    let escaped_plain = latex_escape(plain, false)
+                    let title = if body == escaped_plain { move body } else { "\\texorpdfstring{$body}{$escaped_plain}" }
+                    let base = if block.identifier.is_empty() { heading_id(plain) } else { block.identifier.clone() }
+                    let label = latex_identifier(base, mut ids)
+                    let commands = ["part", "chapter", "section", "subsection", "subsubsection", "paragraph", "subparagraph"]
+                    let command = commands[block.level + 1 - division]
+                    out.push("\\$command{$title}\\label{$label}\n")
+                }
+            },
+            .Code => {
+                let code = std.text.join(block.lines, "\n")
+                if code.contains("\\end{verbatim}") {
+                    out.push("\\begin{flushleft}\n")
+                    for line in block.lines {
+                        out.push("\\texttt{${latex_escape(line, false)}}\\par\n")
+                    }
+                    out.push("\\end{flushleft}\n")
+                } else {
+                    out.push("\\begin{verbatim}\n$code\n\\end{verbatim}\n")
+                }
+            },
+            .Rule => out.push("\\begin{center}\\rule{0.5\\linewidth}{0.5pt}\\end{center}\n"),
+            .Quote => {
+                out.push("\\begin{quote}\n")
+                latex_blocks(block.children, markdown, list_depth, division, mut ids, mut out)
+                out.push("\\end{quote}\n")
+            },
+            .BulletList | .OrderedList => {
+                let ordered = block.kind == .OrderedList
+                let environment = if ordered { "enumerate" } else { "itemize" }
+                out.push("\\begin{$environment}\n")
+                if ordered && list_depth < 4 {
+                    let counter = ["enumi", "enumii", "enumiii", "enumiv"][list_depth]
+                    if !block.html_origin {
+                        let delimiter = if block.info == "OneParen" { ")" } else { "." }
+                        out.push("\\def\\label$counter{\\arabic{$counter}$delimiter}\n")
+                    }
+                    if block.level != 1 {
+                        let start = if block.level == 0 { "-1" } else { "${block.level - 1}" }
+                        out.push("\\setcounter{$counter}{$start}\n")
+                    }
+                }
+                if !block.loose { out.push("\\tightlist\n") }
+                for item in block.items {
+                    out.push("\\item\n")
+                    let item_text = ""
+                    latex_blocks(item, markdown, if ordered { list_depth + 1 } else { list_depth }, division, mut ids, mut item_text)
+                    for line in item_text.lines() {
+                        if !line.is_empty() { out.push("  ") }
+                        out.push("$line\n")
+                    }
+                }
+                out.push("\\end{$environment}\n")
+            },
+            .Figure => {
+                if link_target(text, 1) is .Some(image) {
+                    let caption = ""
+                    for child in block.children {
+                        if !caption.is_empty() { caption.push("\\\\\n") }
+                        let line = std.text.join(child.lines, " ")
+                        caption.push(latex_inline(line, markdown, 0))
+                    }
+                    let label = if block.identifier.is_empty() { "" } else {
+                        "\\label{${latex_identifier(block.identifier, mut ids)}}"
+                    }
+                    out.push("\\begin{figure}\n\\centering\n${latex_image(image)}\n\\caption{$caption}$label\n\\end{figure}\n")
+                }
+            },
+            .Table => latex_table(block, markdown, mut out),
+        }
+    }
+}
+
+fn write_latex(blocks: Vec<Block>, markdown: bool, standalone: bool) -> str {
+    write_latex_division(blocks, markdown, standalone, 0)
+}
+
+fn write_latex_division(blocks: Vec<Block>, markdown: bool, standalone: bool, division: u64) -> str {
+    let out = ""
+    let ids: Set<str> = Set.new()
+    if standalone {
+        out.push(if division == 0 { "\\documentclass{article}\n" } else { "\\documentclass{book}\n" })
+        out.push("\\usepackage{iftex}\n\\ifPDFTeX\n\\usepackage[T1]{fontenc}\n\\fi\n")
+        out.push("\\usepackage{amsmath,amssymb}\n\\usepackage{graphicx,longtable,booktabs}\n\\usepackage[normalem]{ulem}\n\\usepackage[hidelinks]{hyperref}\n")
+        out.push("\\providecommand{\\tightlist}{\\setlength{\\itemsep}{0pt}\\setlength{\\parskip}{0pt}}\n")
+        out.push("\\providecommand{\\pandocbounded}[1]{#1}\n")
+        out.push("\\begin{document}\n")
+    }
+    latex_blocks(blocks, markdown, 0, division, mut ids, mut out)
+    if standalone { out.push("\\end{document}\n") }
+    out
+}

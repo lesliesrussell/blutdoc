@@ -1,0 +1,385 @@
+namespace blutdoc
+
+@derive(Copy, Eq)
+enum Format { Markdown, Plain, Html, Pdf, Latex, Json, Csv, Tsv, Epub, Rst, Org, Docx, Typst, Man, Rtf, Bibtex, Biblatex, Csljson, Ris, Odt, Ipynb }
+
+fn html_escape(text: str) -> str {
+    text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;").replace("'", "&#39;")
+}
+
+fn code_span_end(text: str, start: u64, count: u64) -> u64 {
+    let i = start
+    while i < text.len() {
+        let candidate = text.find_from("`", i) ?? text.len()
+        if candidate == text.len() { break }
+        let length = fence_length(text[candidate..text.len()], 96)
+        if length == count { return candidate }
+        i = candidate + length
+    }
+    text.len()
+}
+
+fn emphasis_word(text: str, byte_index: u64) -> bool {
+    if byte_index >= text.len() { return false }
+    let boundary = text.floor_char_boundary(byte_index)
+    for scalar in text[boundary..text.len()].chars() {
+        return std.text.is_alphanumeric(scalar)
+    }
+    false
+}
+
+fn inline_emphasis_end(text: str, start: u64, count: u64, marker: u8) -> u64 {
+    let i = start
+    while i < text.len() {
+        let byte = text.byte(i)
+        if byte == 92 && i + 1 < text.len() && text.byte(i + 1) < 128 {
+            i = i + 2
+        } else if byte == 96 {
+            let run = fence_length(text[i..text.len()], byte)
+            let end = code_span_end(text, i + run, run)
+            i = if end < text.len() { end + run } else { i + run }
+        } else if byte == marker {
+            let run = fence_length(text[i..text.len()], marker)
+            if run == count && i > start && !html_space(text.byte(i - 1)) &&
+                (marker != 95 || !emphasis_word(text, i + run)) { return i }
+            i = i + run
+        } else {
+            i = i + 1
+            while i < text.len() && !text.is_char_boundary(i) { i = i + 1 }
+        }
+    }
+    text.len()
+}
+
+fn inline_text(text: str, html: bool, depth: u64) -> str {
+    let notes = NoteState {}
+    inline_render(text, html, depth, mut notes)
+}
+
+fn inline_render(text: str, html: bool, depth: u64, mut notes: NoteState) -> str {
+    if depth >= 32 {
+        return if html { html_escape(text) } else { text.clone() }
+    }
+    let out = ""
+    let cursor: u64 = 0
+    let literal: u64 = 0
+    let single_quote = false
+    let double_quote = false
+    while cursor < text.len() {
+        let byte = text.byte(cursor)
+        let rendered = ""
+        let end = cursor
+        if byte == 64 && notes.citations.enabled {
+            if citation_at(text, cursor, html, mut notes.citations) is .Some((citation, next)) {
+                rendered = citation.clone()
+                end = next
+            }
+        } else if html && notes.mathml && byte == 36 {
+            if html_math_at(text, cursor) is .Some((math, next)) {
+                rendered = math.clone()
+                end = next
+            }
+        } else if byte == 60 && notes.raw_html {
+            if automatic_link(text, cursor) is .Some((label, target, class, next)) {
+                rendered = if html {
+                    "<a href=\"${html_escape(target)}\" class=\"$class\">${html_escape_prose(label)}</a>"
+                } else { label.clone() }
+                end = next
+            } else if html_tag(text, cursor) is .Some(tag) {
+                if html { rendered = text[cursor..tag.end].clone() }
+                end = tag.end
+            }
+        } else if notes.smart && (byte == 34 || byte == 39) {
+            rendered = if byte == 39 { smart_quote(text, cursor, true, mut single_quote) }
+                else { smart_quote(text, cursor, false, mut double_quote) }
+            end = cursor + 1
+        } else if notes.smart && byte == 45 && cursor + 1 < text.len() && text.byte(cursor + 1) == 45 {
+            let count = fence_length(text[cursor..text.len()], 45)
+            rendered = smart_dashes(count)
+            end = cursor + count
+        } else if notes.smart && byte == 46 && cursor + 2 < text.len() && text.byte(cursor + 1) == 46 && text.byte(cursor + 2) == 46 {
+            rendered = "…"
+            end = cursor + 3
+        } else if byte == 38 {
+            if entity_at(text, cursor) is .Some((value, next)) {
+                end = next
+                if html && value != "'" && value != "\"" { rendered = html_escape_prose(value) }
+                else { rendered = value.clone() }
+            }
+        } else if byte == 10 {
+            end = cursor + 1
+            rendered = if notes.wrap == .Preserve { "\n" } else { " " }
+        } else if (byte == 92 || byte == 32) && cursor + 1 < text.len() &&
+            (text.byte(cursor + 1) == 10 || (byte == 32 && text.byte(cursor + 1) == 32)) {
+            let count = if byte == 32 { fence_length(text[cursor..text.len()], 32) } else { 1 }
+            if cursor + count < text.len() && text.byte(cursor + count) == 10 {
+                end = cursor + count + 1
+                rendered = if byte == 92 || count >= 2 {
+                    if html { "<br />\n" } else { "\n" }
+                } else { " " }
+            }
+        } else if byte == 92 && cursor + 1 < text.len() {
+            let next = text.byte(cursor + 1)
+            if (next >= 33 && next <= 47) || (next >= 58 && next <= 64) ||
+                (next >= 91 && next <= 96) || (next >= 123 && next <= 126) {
+                end = cursor + 2
+                let value = text[cursor + 1..end].clone()
+                rendered = if html { html_escape_prose(value) } else { move value }
+            }
+        } else if byte == 91 || (byte == 33 && cursor + 1 < text.len() && text.byte(cursor + 1) == 91) {
+            let image = byte == 33
+            let opening = if image { cursor + 1 } else { cursor }
+            if !image && citation_at(text, opening, html, mut notes.citations) is .Some((citation, next)) {
+                rendered = citation.clone()
+                end = next
+            } else if !image && note_reference(text, opening, if html { .Html } else { .Plain }, mut notes) is .Some((body, next)) {
+                rendered = body.clone()
+                end = next
+            } else if link_target(text, opening) is .Some(target) {
+                end = target.end
+                if image && html {
+                    rendered = html_image(set_image_extension(target, notes.image_extension), depth + 1)
+                } else {
+                    let label = inline_render(target.label, html, depth + 1, mut notes)
+                    rendered = if image { "[$label]" } else if html {
+                        "<a href=\"${html_escape(target.url)}\"${link_title(target)}>$label</a>"
+                    } else { move label }
+                }
+            }
+        } else if byte == 94 || byte == 126 {
+            if inline_decoration(text, cursor) is .Some(span) {
+                let body = inline_render(span.content, html, depth + 1, mut notes)
+                if html {
+                    let tag = match span.kind {
+                        .Strike => "del",
+                        .Super => "sup",
+                        .Sub => "sub",
+                    }
+                    rendered = "<$tag>$body</$tag>"
+                } else {
+                    rendered = plain_decoration(body, span.kind)
+                }
+                end = span.end
+            }
+        } else if byte == 42 || byte == 95 || byte == 96 {
+            let count = fence_length(text[cursor..text.len()], byte)
+            let enabled = byte != 95 || cursor == 0 || !emphasis_word(text, cursor - 1)
+            if byte == 96 || (count <= 3 && enabled) {
+                let start = cursor + count
+                let close = if byte == 96 { code_span_end(text, start, count) }
+                    else { inline_emphasis_end(text, start, count, byte) }
+                if close > start && close < text.len() {
+                    let value = if byte == 96 { text[start..close].trim().replace("\n", " ") } else { text[start..close].clone() }
+                    if byte == 96 {
+                        rendered = if html { "<code>${html_escape_prose(value)}</code>" } else { move value }
+                    } else if !html_space(value.byte(0)) && !html_space(value.byte(value.len() - 1)) {
+                        let body = inline_render(value, html, depth + 1, mut notes)
+                        rendered = if !html { move body }
+                            else if count == 3 { "<strong><em>$body</em></strong>" }
+                            else if count == 2 { "<strong>$body</strong>" }
+                            else { "<em>$body</em>" }
+                    }
+                    if byte == 96 || !rendered.is_empty() { end = close + count }
+                }
+            }
+            if end == cursor {
+                cursor = cursor + count
+                continue
+            }
+        }
+        if end > cursor {
+            let before = text[literal..cursor].clone()
+            out.push(if html { html_escape_prose(before) } else { move before })
+            out.push(rendered)
+            cursor = end
+            literal = end
+        } else {
+            cursor = cursor + 1
+            while cursor < text.len() && !text.is_char_boundary(cursor) { cursor = cursor + 1 }
+        }
+    }
+    let tail = text[literal..text.len()].clone()
+    out.push(if html { html_escape_prose(tail) } else { move tail })
+    out
+}
+
+fn display_text(text: str, format: Format, markdown: bool) -> str {
+    let notes = NoteState {}
+    display_with_notes(text, format, markdown, mut notes)
+}
+
+fn display_with_notes(text: str, format: Format, markdown: bool, mut notes: NoteState) -> str {
+    if markdown && format != .Markdown { return inline_render(text, format == .Html, 0, mut notes) }
+    if format == .Html { return html_escape(text) }
+    if markdown && format == .Markdown { return markdown_writer_text(text, mut notes) }
+    text.clone()
+}
+
+fn heading_id(title: str) -> str {
+    let id = ""
+    let separated = false
+    for scalar in title.lower().chars() {
+        let letter = std.text.is_alphabetic(scalar)
+        if id.is_empty() && !letter { continue }
+        if std.text.is_whitespace(scalar) {
+            separated = true
+        } else if std.text.is_alphanumeric(scalar) || scalar == 45 || scalar == 46 || scalar == 95 {
+            if separated { id.push("-") }
+            separated = false
+            std.text.push_char(mut id, scalar)
+        }
+    }
+    if id.is_empty() { "section" } else { move id }
+}
+
+fn write_document(blocks: Vec<Block>, format: Format, markdown: bool) -> str {
+    let notes = NoteState {}
+    write_document_notes(blocks, format, markdown, mut notes)
+}
+
+fn write_document_notes(blocks: Vec<Block>, format: Format, markdown: bool, mut notes: NoteState) -> str {
+    let out = ""
+    let ids: Set<str> = Set.new()
+    if format == .Html && notes.section_divs {
+        write_sections(blocks, markdown, mut ids, mut notes, mut out)
+    } else {
+        write_blocks(blocks, format, markdown, false, mut ids, mut notes, mut out)
+    }
+    let footnotes = ""
+    write_notes(mut notes, format, mut ids, mut footnotes)
+    write_bibliography(notes.citations, format, mut out)
+    out.push(footnotes)
+    if format == .Markdown { flush_markdown_references(mut notes.references, mut out) }
+    out
+}
+
+fn write_blocks(blocks: Vec<Block>, format: Format, markdown: bool, tight: bool, mut ids: Set<str>, mut notes: NoteState, mut out: str) {
+    let first = true
+    let outer = notes.write_depth == 0
+    notes.write_depth = notes.write_depth + 1
+    for block in blocks {
+        if format == .Markdown && outer && !first &&
+            (notes.references.location == "block" || (notes.references.location == "section" && block.kind == .Heading)) {
+            flush_markdown_references(mut notes.references, mut out)
+        }
+        if block.kind == .RawHtml && format == .Plain && block.children.is_empty() { continue }
+        if format != .Html && !first && !tight { out.push("\n") }
+        first = false
+        if block.kind == .RawHtml {
+            if (format == .Html || format == .Markdown) && !block.info.is_empty() { out.push("${block.info}\n") }
+            if !block.children.is_empty() { write_blocks(block.children, format, markdown, false, mut ids, mut notes, mut out) }
+            if format == .Html || format == .Markdown {
+                for line in block.lines { out.push("$line\n") }
+            }
+            continue
+        }
+        if block.kind == .Table {
+            write_table(block, format, mut notes, mut out)
+            continue
+        }
+        if block.kind == .BulletList || block.kind == .OrderedList {
+            write_list(block, format, markdown, mut ids, mut notes, mut out)
+            continue
+        }
+        if block.kind == .Figure {
+            write_html_figure(block, format, markdown, mut ids, mut notes, mut out)
+            continue
+        }
+        let text = std.text.join(block.lines, if format == .Markdown || markdown { "\n" } else { " " })
+        match (format, block.kind) {
+            (.Html, .Paragraph) => {
+                if tight || block.paragraph_plain { out.push("${display_with_notes(text, format, markdown, mut notes)}\n") }
+                else if block.html_origin { out.push("<p>${display_with_notes(text, format, markdown, mut notes)}</p>\n") }
+                else { out.push(html_paragraph(text, markdown, mut notes)) }
+            },
+            (.Html, .Heading) => {
+                let body = display_with_notes(text, format, markdown, mut notes)
+                let base = if block.identifier.is_empty() { heading_id(inline_text(text, false, 0)) } else { block.identifier.clone() }
+                let id = base.clone()
+                let suffix: u64 = 1
+                while !block.explicit_id && ids.contains(id) {
+                    id = "$base-$suffix"
+                    suffix = suffix + 1
+                }
+                let escaped = html_escape(id)
+                let _ = ids.insert(move id)
+                let level = block.level
+                let number = block.section_number
+                let attr = if number.is_empty() { "" } else { " data-number=\"$number\"" }
+                let label = if number.is_empty() { "" } else { "<span class=\"header-section-number\">$number</span> " }
+                let id_attr = if block.section_header || (block.omit_auto_id && block.identifier.is_empty()) { "" } else { " id=\"$escaped\"" }
+                out.push("<h$level${html_block_attributes(block, "")}$attr$id_attr>$label$body</h$level>\n")
+            },
+            (.Html, .Rule) => out.push("<hr />\n"),
+            (.Html, .Quote) => {
+                out.push("<blockquote>\n")
+                if block.children.is_empty() { out.push("\n") }
+                write_blocks(block.children, format, markdown, false, mut ids, mut notes, mut out)
+                out.push("</blockquote>\n")
+            },
+            (.Html, .Code) => {
+                if notes.syntax_highlight && highlight_code(block, notes.highlight_index) is .Some(rendered) {
+                    out.push(rendered)
+                    if block.identifier.is_empty() { notes.highlight_index = notes.highlight_index + 1 }
+                    continue
+                }
+                let code = html_escape(std.text.join(block.lines, "\n"))
+                let language = block.info.split(" ")[0].clone()
+                let id = if block.identifier.is_empty() { "" } else { " id=\"${html_escape(block.identifier)}\"" }
+                let attr = html_block_attributes(block, language)
+                out.push("<pre$id$attr><code>$code</code></pre>\n")
+            },
+            (.Markdown, .Heading) => {
+                let text = markdown_writer_text(text, mut notes)
+                let id = block.identifier
+                let explicit = block.explicit_id || (block.html_origin && !id.is_empty() &&
+                    id != heading_id(inline_text(text, false, 0)))
+                let attr = markdown_attributes(block, explicit)
+                if notes.setext_headings && block.level <= 2 && !text.contains("\n") {
+                    out.push("$text$attr\n")
+                    let marker = if block.level == 1 { "=" } else { "-" }
+                    let width = std.text.str_width(text) + std.text.str_width(attr)
+                    for _ in 0..std.num.max(width, 1) { out.push(marker) }
+                    out.push("\n")
+                } else {
+                    for _ in 0..block.level { out.push("#") }
+                    out.push(" $text$attr\n")
+                }
+            },
+            (.Markdown, .Rule) => out.push("---\n"),
+            (.Markdown | .Plain, .Quote) => {
+                let content = ""
+                write_blocks(block.children, format, markdown, false, mut ids, mut notes, mut content)
+                if content.is_empty() && format == .Markdown { out.push(">\n") }
+                for line in content.lines() {
+                    if line.is_empty() {
+                        out.push(if format == .Markdown { ">\n" } else { "\n" })
+                    } else {
+                        out.push(if format == .Markdown { "> $line\n" } else { "  $line\n" })
+                    }
+                }
+            },
+            (.Markdown, .Code) => {
+                let fence = "```"
+                for line in block.lines {
+                    let count = fence_length(line.trim(), 96)
+                    while count >= fence.len() { fence.push("`") }
+                }
+                out.push("$fence${block.info}${markdown_attributes(block, true)}\n")
+                for line in block.lines { out.push("$line\n") }
+                out.push("$fence\n")
+            },
+            (.Plain, .Paragraph) => {
+                let body = display_with_notes(text, format, markdown, mut notes).trim_end()
+                let rendered = if notes.wrap == .Auto { wrap_prose(body, notes.columns, false) } else { move body }
+                out.push("$rendered\n")
+            },
+            (.Plain, .Rule) => out.push("------------------------------------------------------------------------\n"),
+            (.Plain, .Code) => {
+                for line in block.lines { out.push("    $line\n") }
+            },
+            _ => out.push("${display_with_notes(text, format, markdown, mut notes)}\n"),
+        }
+    }
+    notes.write_depth = notes.write_depth - 1
+}

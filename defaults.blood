@@ -1,0 +1,82 @@
+namespace blutdoc
+
+fn yaml_scalar(raw: str) -> str {
+    let value = raw.trim()
+    if value.len() >= 2 && value.starts_with("'") && value.ends_with("'") {
+        return value[1..value.len() - 1].clone().replace("''", "'")
+    }
+    if value.len() >= 2 && value.starts_with("\"") && value.ends_with("\"") {
+        return std.json.decode<str>(value) ?? value[1..value.len() - 1].clone()
+    }
+    let comment = value.find(" #") ?? value.len()
+    value[0..comment].trim()
+}
+
+fn read_defaults(path: str, mut options: Options) needs { std.sys.Fs } fails { UsageError, std.sys.IoError, std.Malformed } {
+    let source = std.sys.Fs.read_text(path)?
+    let group = ""
+    for line in source.lines() {
+        let text = line.trim()
+        if text.is_empty() || text.starts_with("#") || text == "---" || text == "..." { continue }
+        if line.starts_with(" ") || line.starts_with("\t") {
+            if text.starts_with("- ") {
+                let item = yaml_scalar(text[2..text.len()])
+                match group {
+                    "input-files" => options.inputs.push(move item),
+                    "bibliography" => options.bibliography.push(move item),
+                    "filters" => options.filters.push(move item),
+                    "metadata-files" => options.metadata_files.push(move item),
+                    "css" => set_option(mut options, "--css", item)?,
+                    "include-in-header" => set_option(mut options, "--include-in-header", item)?,
+                    "include-before-body" => set_option(mut options, "--include-before-body", item)?,
+                    "include-after-body" => set_option(mut options, "--include-after-body", item)?,
+                    _ => fail UsageError { message: "unsupported list in defaults file '$path': $group" },
+                }
+            } else {
+                let colon = text.find(":") ?? text.len()
+                if colon == 0 || colon == text.len() {
+                    fail UsageError { message: "expected a key and scalar value in '$path'" }
+                }
+                let key = text[0..colon].trim()
+                let value = yaml_scalar(text[colon + 1..text.len()])
+                match group {
+                    "metadata" => options.metadata.insert(move key, move value),
+                    "variables" => options.variables.insert(move key, move value),
+                    _ => fail UsageError { message: "unsupported mapping in defaults file '$path': $group" },
+                }
+            }
+            continue
+        }
+        let colon = text.find(":") ?? text.len()
+        if colon == 0 || colon == text.len() { fail UsageError { message: "expected a defaults key in '$path'" } }
+        let key = text[0..colon].trim()
+        let value = yaml_scalar(text[colon + 1..text.len()])
+        group = ""
+        if value.is_empty() {
+            group = key.clone()
+            match group {
+                "metadata" | "variables" | "input-files" | "metadata-files" | "bibliography" | "filters" | "css" |
+                "include-in-header" | "include-before-body" | "include-after-body" => (),
+                _ => fail UsageError { message: "unsupported or empty defaults key '$key'" },
+            }
+            continue
+        }
+        match key {
+            "citeproc" => options.citeproc = boolean_flag(key, value)?,
+            "fail-if-warnings" => options.fail_if_warnings = boolean_flag(key, value)?,
+            "standalone" => options.standalone = boolean_flag(key, value)?,
+            "file-scope" => options.file_scope = boolean_flag(key, value)?,
+            "ascii" => options.ascii = boolean_flag(key, value)?,
+            "preserve-tabs" => options.preserve_tabs = boolean_flag(key, value)?,
+            "strip-comments" => options.strip_comments = boolean_flag(key, value)?,
+            "toc" | "table-of-contents" => options.toc = boolean_flag(key, value)?,
+            "section-divs" => options.section_divs = boolean_flag(key, value)?,
+            "number-sections" => options.number_sections = boolean_flag(key, value)?,
+            "input-file" => options.inputs.push(move value),
+            "from" | "reader" => set_option(mut options, "--from", value)?,
+            "to" | "writer" => set_option(mut options, "--to", value)?,
+            "output-file" => set_option(mut options, "--output", value)?,
+            _ => set_option(mut options, "--$key", value)?,
+        }
+    }
+}

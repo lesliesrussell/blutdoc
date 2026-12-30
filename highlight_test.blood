@@ -1,0 +1,17 @@
+namespace blutdoc
+
+test "JSON highlighting emits the Pandoc line wrapper, token classes and escapes" {
+    let block = Block { kind: .Code, info: "json", lines: ["{", "  \"x\": [1, true, null],", "  \"s\": \"a\\nb\"", "}"] }
+    let actual = highlight_code(block, 1) ?? ""
+    let expected = "<div class=\"sourceCode\" id=\"cb1\"><pre class=\"sourceCode json\"><code class=\"sourceCode json\"><span id=\"cb1-1\"><a href=\"#cb1-1\" aria-hidden=\"true\" tabindex=\"-1\"></a><span class=\"fu\">{</span></span>\n<span id=\"cb1-2\"><a href=\"#cb1-2\" aria-hidden=\"true\" tabindex=\"-1\"></a>  <span class=\"dt\">&quot;x&quot;</span><span class=\"fu\">:</span> <span class=\"ot\">[</span><span class=\"dv\">1</span><span class=\"ot\">,</span> <span class=\"kw\">true</span><span class=\"ot\">,</span> <span class=\"kw\">null</span><span class=\"ot\">]</span><span class=\"fu\">,</span></span>\n<span id=\"cb1-3\"><a href=\"#cb1-3\" aria-hidden=\"true\" tabindex=\"-1\"></a>  <span class=\"dt\">&quot;s&quot;</span><span class=\"fu\">:</span> <span class=\"st\">&quot;a</span><span class=\"ch\">\\n</span><span class=\"st\">b&quot;</span></span>\n<span id=\"cb1-4\"><a href=\"#cb1-4\" aria-hidden=\"true\" tabindex=\"-1\"></a><span class=\"fu\">}</span></span></code></pre></div>\n"
+    assert actual == expected
+}
+
+test "numbered JSON highlighting honors explicit IDs and initial line numbers" {
+    let block = Block { kind: .Code, identifier: "sample", classes: ["json", "numberLines"],
+        attributes: [Attribute { key: "startFrom", value: "10" }], lines: ["true"] }
+    let actual = highlight_code(block, 1) ?? ""
+    let expected = "<div class=\"sourceCode\" id=\"sample\" data-startFrom=\"10\"><pre class=\"sourceCode numberSource json numberLines\"><code class=\"sourceCode json\" style=\"counter-reset: source-line 9;\"><span id=\"sample-10\"><a href=\"#sample-10\" aria-label=\"10\"></a><span class=\"kw\">true</span></span></code></pre></div>\n"
+    assert actual == expected
+    assert highlight_code(Block { kind: .Code, info: "unrecognized", lines: ["true"] }, 1).is_none()
+}

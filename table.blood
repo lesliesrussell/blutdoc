@@ -1,0 +1,212 @@
+namespace blutdoc
+
+@derive(Copy, Eq)
+enum Alignment { Default, Left, Center, Right }
+
+struct PipeRow {
+    cells: Vec<str>,
+    has_pipe: bool,
+}
+
+fn pipe_row(line: str) -> PipeRow {
+    let cells: Vec<str> = []
+    let has_pipe = false
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < line.len() {
+        let byte = line.byte(i)
+        if byte == 92 && i + 1 < line.len() && (line.byte(i + 1) == 92 || line.byte(i + 1) == 124 || line.byte(i + 1) == 96) {
+            i = i + 2
+            continue
+        }
+        if byte == 96 {
+            let count = fence_length(line[i..line.len()], 96)
+            let closing = code_span_end(line, i + count, count)
+            i = if closing == line.len() { i + count } else { closing + count }
+            continue
+        }
+        if byte == 124 {
+            has_pipe = true
+            if i > 0 { cells.push(line[start..i].trim()) }
+            start = i + 1
+        }
+        i = i + 1
+        while i < line.len() && !line.is_char_boundary(i) { i = i + 1 }
+    }
+    if start < line.len() { cells.push(line[start..line.len()].trim()) }
+    PipeRow { cells, has_pipe }
+}
+
+fn read_table(header_line: str, separator_line: str) -> Option<Block> {
+    if !header_line.contains("|") || !separator_line.contains("|") { return .None }
+    let header = pipe_row(header_line)
+    let separator = pipe_row(separator_line)
+    if !header.has_pipe || !separator.has_pipe || header.cells.is_empty() ||
+        header.cells.len() != separator.cells.len() { return .None }
+    let align: Vec<Alignment> = []
+    for cell in separator.cells {
+        let left = cell.starts_with(":")
+        let right = cell.ends_with(":")
+        let start: u64 = if left { 1 } else { 0 }
+        let end = if right { cell.len() - 1 } else { cell.len() }
+        if end <= start { return .None }
+        let dashes = cell[start..end]
+        if fence_length(dashes, 45) != dashes.len() { return .None }
+        align.push(match (left, right) {
+            (true, true) => Alignment.Center,
+            (true, false) => Alignment.Left,
+            (false, true) => Alignment.Right,
+            _ => Alignment.Default,
+        })
+    }
+    .Some(Block { kind: .Table, rows: [header.cells], align })
+}
+
+fn table_caption(line: str) -> Option<str> {
+    if line.starts_with(": ") { .Some(line[2..line.len()].trim()) }
+    else if line.starts_with("Table: ") { .Some(line[7..line.len()].trim()) }
+    else { .None }
+}
+
+fn read_pipe_table(lines: Vec<str>, mut i: u64) -> Option<Block> {
+    let header = i
+    let caption = table_caption(lines[i].trim()) ?? ""
+    if !caption.is_empty() {
+        header = header + 1
+        if header < lines.len() && lines[header].trim().is_empty() { header = header + 1 }
+    }
+    if header + 1 >= lines.len() { return .None }
+    let .Some(table) = read_table(lines[header].trim(), lines[header + 1].trim()) else { return .None }
+    let block = table.clone()
+    i = header + 2
+    while i < lines.len() {
+        let next = lines[i].trim()
+        if block_kind(next) != .Paragraph || !next.contains("|") || table_caption(next).is_some() { break }
+        let row = pipe_row(next)
+        if !row.has_pipe { break }
+        block.rows.push(row.cells.clone())
+        i = i + 1
+    }
+    if caption.is_empty() {
+        let candidate = i
+        if candidate < lines.len() && lines[candidate].trim().is_empty() { candidate = candidate + 1 }
+        if candidate < lines.len() {
+            if table_caption(lines[candidate].trim()) is .Some(after) {
+                block.caption = after.clone()
+                i = candidate + 1
+            }
+        }
+    } else { block.caption = move caption }
+    .Some(block)
+}
+
+fn html_table_row(row: Vec<str>, align: Vec<Alignment>, tag: str, mut notes: NoteState, mut out: str) {
+    out.push("<tr>\n")
+    for i in 0..align.len() {
+        let style = match align[i] {
+            .Default => "",
+            .Left => " style=\"text-align: left;\"",
+            .Center => " style=\"text-align: center;\"",
+            .Right => " style=\"text-align: right;\"",
+        }
+        let cell = if i < row.len() { inline_render(row[i], true, 0, mut notes) } else { "" }
+        out.push("<$tag$style>$cell</$tag>\n")
+    }
+    out.push("</tr>\n")
+}
+
+fn write_table(block: Block, format: Format, mut notes: NoteState, mut out: str) {
+    if format == .Html {
+        out.push("<table>\n")
+        if !block.caption.is_empty() {
+            out.push("<caption>${inline_render(block.caption, true, 0, mut notes)}</caption>\n")
+        }
+        if block.table_header {
+            out.push("<thead>\n")
+            html_table_row(block.rows[0], block.align, "th", mut notes, mut out)
+            out.push("</thead>\n")
+        }
+        out.push("<tbody>\n")
+        for i in 1..block.rows.len() { html_table_row(block.rows[i], block.align, "td", mut notes, mut out) }
+        out.push("</tbody>\n</table>\n")
+        return
+    }
+    if format == .Plain {
+        write_plain_table(block, mut notes, mut out)
+        if !block.caption.is_empty() {
+            out.push("\n  : ${display_with_notes(block.caption, format, true, mut notes)}\n")
+        }
+        return
+    }
+    for row_index in 0..block.rows.len() {
+        let row = block.rows[row_index]
+        out.push("|")
+        for i in 0..block.align.len() {
+            let value = if i < row.len() { markdown_writer_text(row[i], mut notes) } else { "" }
+            out.push(" $value |")
+        }
+        out.push("\n")
+        if row_index == 0 {
+            out.push("|")
+            for align in block.align {
+                let marker = match align {
+                    .Default => "---",
+                    .Left => ":---",
+                    .Center => ":---:",
+                    .Right => "---:",
+                }
+                out.push(" $marker |")
+            }
+            out.push("\n")
+        }
+    }
+    if !block.caption.is_empty() {
+        out.push("\n  : ${markdown_writer_text(block.caption, mut notes)}\n")
+    }
+}
+
+fn write_plain_table(block: Block, mut notes: NoteState, mut out: str) {
+    let rows: Vec<Vec<str>> = []
+    let widths: Vec<u64> = Vec.filled(block.align.len(), 2)
+    for row in block.rows {
+        let values: Vec<str> = []
+        for i in 0..widths.len() {
+            let value = if i < row.len() { display_with_notes(row[i], .Plain, true, mut notes) } else { "" }
+            // The simple table format allocates two extra columns per cell.
+            widths[i] = std.num.max(widths[i], std.text.str_width(value) + 2)
+            values.push(move value)
+        }
+        rows.push(move values)
+    }
+    let first_row: u64 = if block.table_header { 0 } else { 1 }
+    for row_index in first_row..rows.len() {
+        let row = rows[row_index]
+        out.push("  ")
+        for i in 0..widths.len() {
+            let width = widths[i]
+            let value = row[i]
+            let extra = width - std.text.str_width(value)
+            let left = match block.align[i] {
+                .Center => extra / 2,
+                .Right => extra,
+                _ => 0,
+            }
+            if i + 1 < widths.len() || !value.is_empty() {
+                for _ in 0..left { out.push(" ") }
+            }
+            out.push(value)
+            if i + 1 < widths.len() {
+                for _ in left..extra + 1 { out.push(" ") }
+            }
+        }
+        out.push("\n")
+        if row_index == 0 && block.table_header {
+            out.push("  ")
+            for i in 0..widths.len() {
+                if i > 0 { out.push(" ") }
+                for _ in 0..widths[i] { out.push("-") }
+            }
+            out.push("\n")
+        }
+    }
+}

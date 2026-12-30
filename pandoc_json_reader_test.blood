@@ -1,0 +1,50 @@
+namespace blutdoc
+
+test "Pandoc JSON round trips supported blocks and inlines" {
+    let source = "# A heading\n\nA *brief* report\\\nwith a [link](https://example.org \"Site\") and `code`.\n\n3) One\n4) Two\n\n> Quoted.\n\n```text\na\n\n```\n\n| Name | Value |\n|:---|---:|\n| *A* | 2 |\n\n![Alt](image.png)\n"
+    let metadata: Map<str, str> = Map.new()
+    let input = write_pandoc_json(read_document(source, true), true, metadata, metadata)
+    let decoded = read_pandoc_json(input, mut metadata) ?? []
+    assert !decoded.is_empty()
+    assert write_pandoc_json(decoded, true, metadata, metadata) == input
+}
+
+test "Pandoc JSON reader validates version and preserves prior metadata on failure" {
+    let metadata: Map<str, str> = Map.new()
+    metadata.insert("title", "Original")
+    let bad_version = "{\"pandoc-api-version\":[1,22],\"meta\":{},\"blocks\":[]}"
+    let rejected = try {
+        let _ = read_pandoc_json(bad_version, mut metadata)?
+        false
+    } catch { _ => true }
+    assert rejected
+    let bad_block = "{\"pandoc-api-version\":[1,23],\"meta\":{\"title\":{\"t\":\"MetaString\",\"c\":\"Changed\"}},\"blocks\":[{\"t\":\"Unsupported\",\"c\":[]}]}"
+    let unsupported = try {
+        let _ = read_pandoc_json(bad_block, mut metadata)?
+        false
+    } catch { _ => true }
+    assert unsupported
+    assert (metadata.get("title") ?? "") == "Original"
+}
+
+test "Pandoc JSON reads document metadata and rejects trailing JSON" {
+    let source = "{\"pandoc-api-version\":[1,23,2],\"meta\":{\"title\":{\"t\":\"MetaInlines\",\"c\":[{\"t\":\"Str\",\"c\":\"A\"},{\"t\":\"Space\"},{\"t\":\"Emph\",\"c\":[{\"t\":\"Str\",\"c\":\"title\"}]}]}},\"blocks\":[]}"
+    let metadata: Map<str, str> = Map.new()
+    let _ = read_pandoc_json(source, mut metadata) ?? []
+    assert (metadata.get("title") ?? "") == "A *title*"
+    let rejected = try {
+        let _ = read_pandoc_json("$source null", mut metadata)?
+        false
+    } catch { _ => true }
+    assert rejected
+}
+
+test "Pandoc JSON round trips heading and code block attributes" {
+    let metadata: Map<str, str> = Map.new()
+    let source = "# Heading {#fixed .alpha .beta data-note=\"A & B\"}\n\n~~~ {.text #example title='A sample'}\nx\n~~~"
+    let json = write_pandoc_json(read_document(source, true), true, metadata, metadata)
+    assert json.contains("[\"fixed\",[\"alpha\",\"beta\"],[[\"data-note\",\"A & B\"]]]")
+    assert json.contains("[\"example\",[\"text\"],[[\"title\",\"A sample\"]]]")
+    let decoded = read_pandoc_json(json, mut metadata) ?? []
+    assert write_pandoc_json(decoded, true, metadata, metadata) == json
+}

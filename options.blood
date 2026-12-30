@@ -1,0 +1,353 @@
+namespace blutdoc
+
+@derive(Show)
+struct UsageError { message: str }
+
+struct Options {
+    input_format: Option<Format> = .None,
+    output_format: Option<Format> = .None,
+    inputs: Vec<str> = [],
+    output: str = "-",
+    standalone: bool = false,
+    dump_args: bool = false,
+    ignore_args: bool = false,
+    file_scope: bool = false,
+    toc: bool = false,
+    toc_depth: u64 = 3,
+    number_sections: bool = false,
+    number_offset: Vec<i64> = [],
+    wrap: WrapMode = .Auto,
+    columns: u64 = 72,
+    section_divs: bool = false,
+    latex_division: u64 = 0,
+    id_prefix: str = "",
+    strip_comments: bool = false,
+    smart: bool = true,
+    dialect: str = "",
+    output_dialect: str = "",
+    reference_links: bool = false,
+    reference_location: str = "document",
+    citeproc: bool = false,
+    csl: str = "",
+    bibliography: Vec<str> = [],
+    fail_if_warnings: bool = false,
+    quiet: bool = false,
+    log_file: str = "",
+    ipynb_output: str = "best",
+    syntax_highlight: bool = true,
+    mathml: bool = false,
+    ascii: bool = false,
+    preserve_tabs: bool = false,
+    tab_stop: u64 = 4,
+    heading_shift: i64 = 0,
+    eol: str = "lf",
+    template: str = "",
+    data_dir: str = "",
+    setext_headings: bool = false,
+    figure_above: bool = false,
+    table_below: bool = false,
+    embed_resources: bool = false,
+    image_extension: str = "",
+    resource_path: str = "",
+    extract_media: str = "",
+    epub_subdirectory: str = "EPUB",
+    split_level: u64 = 1,
+    epub_cover: str = "",
+    epub_title_page: bool = true,
+    epub_metadata: str = "",
+    epub_fonts: Vec<str> = [],
+    title_prefix: str = "",
+    metadata: Map<str, str> = Map.new(),
+    variables: Map<str, str> = Map.new(),
+    variable_lists: Map<str, Vec<str>> = Map.new(),
+    metadata_files: Vec<str> = [],
+    filters: Vec<str> = [],
+    css: Vec<str> = [],
+    header: Vec<str> = [],
+    before: Vec<str> = [],
+    after: Vec<str> = [],
+}
+
+fn boolean_flag(flag: str, value: str) -> bool fails { UsageError } {
+    match value {
+        "" | "true" => true,
+        "false" => false,
+        _ => fail UsageError { message: "$flag expects true or false" },
+    }
+}
+
+fn option_value(args: Vec<str>, arg: str, flag: str, eq: u64, mut i: u64) -> str fails { UsageError } {
+    let value = if eq < arg.len() {
+        arg[eq + 1..arg.len()].clone()
+    } else {
+        if i >= args.len() { fail UsageError { message: "missing argument for '$flag'" } }
+        i = i + 1
+        args[i - 1].clone()
+    }
+    if value.is_empty() { fail UsageError { message: "empty argument for '$flag'" } }
+    value
+}
+
+fn assign_value(mut map: Map<str, str>, pair: str) fails { UsageError } {
+    let sep = std.num.min(pair.find("=") ?? pair.len(), pair.find(":") ?? pair.len())
+    let key = pair[0..sep].trim()
+    if key.is_empty() { fail UsageError { message: "metadata and variable keys must be nonempty" } }
+    let value = if sep == pair.len() { "true" } else { pair[sep + 1..pair.len()].clone() }
+    map.insert(move key, move value)
+}
+
+fn set_option(mut options: Options, flag: str, value: str) fails { UsageError } {
+    match flag {
+        "-f" | "-r" | "--from" | "--read" => {
+            options.dialect = ""
+            if value == "commonmark" || value == "gfm" || value == "commonmark_x" {
+                options.input_format = .Some(.Markdown)
+                options.dialect = value.clone()
+                options.smart = value == "commonmark_x"
+            } else if value == "markdown-smart" || value == "markdown+smart" {
+                options.input_format = .Some(.Markdown)
+                options.smart = value == "markdown+smart"
+            } else {
+                options.input_format = .Some(format_named(value)?)
+                options.smart = true
+            }
+        },
+        "-t" | "-w" | "--to" | "--write" => {
+            options.output_dialect = ""
+            if value == "commonmark" || value == "gfm" || value == "commonmark_x" {
+                options.output_format = .Some(.Markdown)
+                options.output_dialect = value.clone()
+            } else { options.output_format = .Some(format_named(value)?) }
+        },
+        "-o" | "--output" => options.output = value.clone(),
+        "--math-method" => {
+            if value != "mathml" { fail UsageError { message: "native math conversion currently supports MathML" } }
+            options.mathml = true
+        },
+        "--wrap" => {
+            options.wrap = match value {
+                "auto" => WrapMode.Auto,
+                "none" => WrapMode.None,
+                "preserve" => WrapMode.Preserve,
+                _ => fail UsageError { message: "--wrap expects auto, none, or preserve" },
+            }
+        },
+        "--syntax-highlighting" => {
+            if value != "none" && value != "default" { fail UsageError { message: "--syntax-highlighting currently supports default or none" } }
+            options.syntax_highlight = value != "none"
+        },
+        "-M" | "--metadata" => assign_value(mut options.metadata, value)?,
+        "-V" | "--variable" => assign_value(mut options.variables, value)?,
+        "--log" => options.log_file = value.clone(),
+        "--csl" => options.csl = value.clone(),
+        "--bibliography" => options.bibliography.push(value.clone()),
+        "-F" | "--filter" => options.filters.push(value.clone()),
+        "--metadata-file" => options.metadata_files.push(value.clone()),
+        "--template" => {
+            options.template = value.clone()
+            options.standalone = true
+        },
+        "-T" | "--title-prefix" => options.title_prefix = value.clone(),
+        "-c" | "--css" => options.css.push(value.clone()),
+        "-H" | "--include-in-header" => {
+            options.header.push(value.clone())
+            options.standalone = true
+        },
+        "-B" | "--include-before-body" => {
+            options.before.push(value.clone())
+            options.standalone = true
+        },
+        "-A" | "--include-after-body" => {
+            options.after.push(value.clone())
+            options.standalone = true
+        },
+        "--data-dir" => options.data_dir = value.clone(),
+        "--top-level-division" => {
+            options.latex_division = match value {
+                "section" => 0,
+                "chapter" => 1,
+                "part" => 2,
+                _ => fail UsageError { message: "--top-level-division expects section, chapter, or part" },
+            }
+        },
+        "--figure-caption-position" | "--table-caption-position" => {
+            if value != "above" && value != "below" { fail UsageError { message: "$flag expects above or below" } }
+            if flag == "--figure-caption-position" { options.figure_above = value == "above" }
+            else { options.table_below = value == "below" }
+        },
+        "--reference-location" => {
+            if value != "block" && value != "section" && value != "document" {
+                fail UsageError { message: "--reference-location expects block, section, or document" }
+            }
+            options.reference_location = value.clone()
+        },
+        "--markdown-headings" => {
+            if value != "atx" && value != "setext" { fail UsageError { message: "--markdown-headings expects atx or setext" } }
+            options.setext_headings = value == "setext"
+        },
+        "--default-image-extension" => options.image_extension = if value.starts_with(".") {
+            value[1..value.len()].clone()
+        } else { value.clone() },
+        "--variable-json" => {
+            let sep = std.num.min(value.find("=") ?? value.len(), value.find(":") ?? value.len())
+            let key = value[0..sep].trim()
+            if key.is_empty() { fail UsageError { message: "--variable-json requires a key" } }
+            let raw = if sep == value.len() { "true" } else { value[sep + 1..value.len()].clone() }
+            let json = try { std.json.Value.parse(raw)? } catch {
+                _ => fail UsageError { message: "--variable-json expects valid JSON" },
+            }
+            if json.is_array() {
+                let entries: Vec<str> = []
+                for i in 0..json.len() {
+                    if json.at_view(i) is .Some(item) { entries.push(json_template_scalar(item)?) }
+                }
+                options.variable_lists.insert(move key, move entries)
+            } else {
+                options.variables.insert(move key, json_template_scalar(json)?)
+            }
+        },
+        "--extract-media" => options.extract_media = value.clone(),
+        "--resource-path" => options.resource_path = value.clone(),
+        "--epub-subdirectory" => options.epub_subdirectory = value.clone(),
+        "--split-level" | "--epub-chapter-level" => {
+            let level = std.num.parse_u64(value) ?? 7
+            if level > 6 { fail UsageError { message: "$flag expects 0 through 6" } }
+            options.split_level = level
+        },
+        "--epub-cover-image" => options.epub_cover = value.clone(),
+        "--epub-metadata" => options.epub_metadata = value.clone(),
+        "--epub-embed-font" => options.epub_fonts.push(value.clone()),
+        "--columns" => {
+            let width = std.num.parse_u64(value) ?? 0
+            if width == 0 { fail UsageError { message: "--columns expects a positive integer" } }
+            options.columns = width
+        },
+        "--id-prefix" => options.id_prefix = value.clone(),
+        "--toc-depth" => {
+            let depth = std.num.parse_u64(value) ?? 0
+            if depth < 1 || depth > 6 { fail UsageError { message: "--toc-depth expects 1 through 6" } }
+            options.toc_depth = depth
+        },
+        "--number-offset" => {
+            let offsets = value.split(",")
+            if offsets.len() > 6 { fail UsageError { message: "--number-offset accepts at most six integers" } }
+            options.number_offset.clear()
+            for offset in offsets {
+                let n = try { std.num.parse_i64(offset)? } catch {
+                    _ => fail UsageError { message: "--number-offset expects comma-separated integers" },
+                }
+                options.number_offset.push(std.num.clamp(n, -1000000000, 1000000000))
+            }
+            options.number_sections = true
+        },
+        "--ipynb-output" => {
+            if value != "all" && value != "none" && value != "best" {
+                fail UsageError { message: "--ipynb-output expects all, none, or best" }
+            }
+            options.ipynb_output = value.clone()
+        },
+        "--eol" => {
+            if value != "lf" && value != "crlf" && value != "native" {
+                fail UsageError { message: "--eol expects lf, crlf, or native" }
+            }
+            options.eol = value.clone()
+        },
+        "--tab-stop" => {
+            let width = std.num.parse_u64(value) ?? 0
+            if width == 0 || width > 64 { fail UsageError { message: "--tab-stop expects an integer from 1 to 64" } }
+            options.tab_stop = width
+        },
+        "--shift-heading-level-by" => {
+            options.heading_shift = try { std.num.parse_i64(value)? } catch {
+                _ => fail UsageError { message: "--shift-heading-level-by expects a signed integer" },
+            }
+        },
+        "--base-header-level" => {
+            let level = std.num.parse_u64(value) ?? 0
+            if level < 1 || level > 6 { fail UsageError { message: "--base-header-level expects 1 through 6" } }
+            options.heading_shift = level.to_i64() - 1
+        },
+        _ => fail UsageError { message: "unknown option '$flag'" },
+    }
+}
+
+fn read_source(path: str) -> str needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    if path == "-" { std.sys.Stdio.read_all_bytes(std.u64.MAX)?.to_str()? }
+    else { std.sys.Fs.read_text(path)? }
+}
+
+fn strip_html_comments(source: str) -> str {
+    let output = ""
+    let start: u64 = 0
+    while start < source.len() {
+        let opening = source.find_from("<!--", start) ?? source.len()
+        output.push(source[start..opening])
+        if opening == source.len() { break }
+        let closing = source.find_from("-->", opening + 4) ?? source.len()
+        if closing == source.len() {
+            output.push(source[opening..source.len()])
+            break
+        }
+        start = closing + 3
+    }
+    output
+}
+
+fn expand_tabs(source: str, width: u64) -> str {
+    if !source.contains("\t") { return source.clone() }
+    let output = ""
+    let column: u64 = 0
+    let start: u64 = 0
+    for i in 0..source.len() {
+        if !source.is_char_boundary(i) { continue }
+        match source.byte(i) {
+            9 => {
+                output.push(source[start..i])
+                let count = width - column % width
+                for _ in 0..count { output.push(" ") }
+                column = column + count
+                start = i + 1
+            },
+            10 | 13 => column = 0,
+            _ => column = column + 1,
+        }
+    }
+    output.push(source[start..source.len()])
+    output
+}
+
+fn shift_headings(mut blocks: Vec<Block>, shift: i64) {
+    if shift == 0 { return }
+    for block in mut blocks {
+        if block.kind == .Heading {
+            let level = block.level.to_i64() + std.num.clamp(shift, -6, 6)
+            if level <= 0 {
+                block.kind = .Paragraph
+                block.level = 0
+            } else {
+                block.level = std.num.min(level, 6).to_u64()
+            }
+        }
+        shift_headings(mut block.children, shift)
+        for item in mut block.items { shift_headings(mut item, shift) }
+    }
+}
+
+fn json_template_scalar(value: std.json.Value) -> str fails { UsageError } {
+    match value {
+        .Str { value } => value.clone(),
+        .Null => "",
+        .Bool { .. } | .Number { .. } => value.encode(),
+        _ => fail UsageError { message: "template lists can contain only JSON scalar values" },
+    }
+}
+
+fn place_captions(mut blocks: Vec<Block>, options: Options) {
+    if !options.table_below && !options.figure_above { return }
+    for block in mut blocks {
+        block.caption_below = options.table_below
+        block.figure_above = options.figure_above
+        place_captions(mut block.children, options)
+        for item in mut block.items { place_captions(mut item, options) }
+    }
+}

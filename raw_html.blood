@@ -1,0 +1,127 @@
+namespace blutdoc
+
+fn read_raw_html(lines: Vec<str>, mut i: u64, depth: u64) -> Option<Block> {
+    let first = lines[i].trim()
+    if first.starts_with("<!--") {
+        let content: Vec<str> = []
+        while i < lines.len() {
+            let line = lines[i]
+            content.push(line.clone())
+            i = i + 1
+            if line.contains("-->") { break }
+        }
+        return .Some(Block { kind: .RawHtml, lines: content })
+    }
+    let .Some(tag) = html_tag(first, 0) else { return .None }
+    if tag.closing || tag.name.is_empty() { return .None }
+    let name = tag.name
+    if name != "script" && name != "style" && name != "pre" && name != "div" { return .None }
+    let close = "</$name>"
+    if first.lower().contains(close) {
+        i = i + 1
+        return .Some(Block { kind: .RawHtml, lines: [first] })
+    }
+    let start = i
+    let end = start + 1
+    let nesting: u64 = 1
+    while end < lines.len() {
+        let line = lines[end].trim()
+        if line.lower().starts_with(close) {
+            nesting = nesting - 1
+            if nesting == 0 { break }
+        } else if name == "div" && line.starts_with("<") {
+            if html_tag(line, 0) is .Some(inner) {
+                if inner.name == name && !inner.closing && !inner.terminal && !line.lower().contains(close) {
+                    nesting = nesting + 1
+                }
+            }
+        }
+        end = end + 1
+    }
+    if end >= lines.len() { return .None }
+    i = end + 1
+    if name == "div" && tag.end == first.len() && depth < 63 {
+        let content = ""
+        for n in start + 1..end {
+            content.push(lines[n])
+            content.push("\n")
+        }
+        let children = read_blocks(content, true, depth + 1)
+        let id = tag.attributes.get("id") ?? ""
+        let classes: Vec<str> = []
+        for class in (tag.attributes.get("class") ?? "").split(" ") {
+            if !class.is_empty() { classes.push(class.clone()) }
+        }
+        let values: Vec<Attribute> = []
+        for key in tag.attributes.keys_view() {
+            if key != "id" && key != "class" {
+                values.push(Attribute { key: key.clone(), value: tag.attributes.get(key) ?? "" })
+            }
+        }
+        return .Some(Block { kind: .RawHtml, info: first, lines: [lines[end].trim()], children,
+            identifier: id, classes, attributes: values })
+    }
+    .Some(Block { kind: .RawHtml, lines: lines.slice(start, i) })
+}
+
+fn automatic_link(text: str, start: u64) -> Option<(str, str, str, u64)> {
+    let end = text.find_from(">", start + 1) ?? text.len()
+    if end == text.len() || end == start + 1 { return .None }
+    let label = text[start + 1..end].clone()
+    for scalar in label.chars() {
+        if std.text.is_whitespace(scalar) || scalar == 60 || scalar == 34 { return .None }
+    }
+    let lower = label.lower()
+    if lower.starts_with("https://") || lower.starts_with("http://") ||
+        lower.starts_with("ftp://") || lower.starts_with("mailto:") {
+        return .Some((label.clone(), label, "uri", end + 1))
+    }
+    let at = label.find("@") ?? label.len()
+    if at == 0 || at == label.len() || !label[at + 1..label.len()].contains(".") { return .None }
+    for i in 0..label.len() {
+        let byte = label.byte(i)
+        if !std.text.is_ascii_alpha(byte) && !std.text.is_ascii_digit(byte) &&
+            byte != 45 && byte != 46 && byte != 64 && byte != 95 && byte != 43 { return .None }
+    }
+    .Some((label.clone(), "mailto:$label", "email", end + 1))
+}
+
+fn strip_markdown_comments(source: str) -> str {
+    if !source.contains("<!--") { return source.clone() }
+    let output = ""
+    let open_comment = false
+    let marker: u8 = 0
+    let fence: u64 = 0
+    for line in source.lines() {
+        if !open_comment && reference_fence(line, mut marker, mut fence) {
+            output.push("$line\n")
+            continue
+        }
+        let cursor: u64 = 0
+        let expanded = ""
+        while cursor < line.len() {
+            if open_comment {
+                let end = line.find_from("-->", cursor) ?? line.len()
+                if end == line.len() { break }
+                open_comment = false
+                cursor = end + 3
+            } else if line.byte(cursor) == 96 {
+                let current = fence_length(line[cursor..line.len()], 96)
+                let close = code_span_end(line, cursor + current, current)
+                let end = if close == line.len() { cursor + current } else { close + current }
+                expanded.push(line[cursor..end])
+                cursor = end
+            } else if line[cursor..line.len()].starts_with("<!--") {
+                open_comment = true
+                cursor = cursor + 4
+            } else {
+                let end = cursor + 1
+                while end < line.len() && !line.is_char_boundary(end) { end = end + 1 }
+                expanded.push(line[cursor..end])
+                cursor = end
+            }
+        }
+        if !open_comment || !expanded.is_empty() { output.push("$expanded\n") }
+    }
+    output
+}

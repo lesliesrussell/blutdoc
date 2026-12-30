@@ -1,0 +1,5 @@
+Package {
+    name: "blutdoc"
+    version: "0.1.0"
+    entry: "blutdoc.main"
+}

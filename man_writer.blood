@@ -1,0 +1,287 @@
+namespace blutdoc
+
+fn man_escape(text: str, literal: bool) -> str {
+    let escaped = text.replace("\\", "\\(rs").replace("'", "\\(aq")
+    if literal { return escaped }
+    escaped.replace("-", "\\-").replace("’", "\\(cq").replace("‘", "\\(oq")
+        .replace("“", "\\(lq").replace("”", "\\(rq").replace("–", "\\(en")
+        .replace("—", "\\(em").replace("…", "\\&...").replace(" ", "\\ ")
+}
+
+fn man_text(text: str, sentence: bool, mut out: str) {
+    let start: u64 = 0
+    let word: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        let byte = text.byte(i)
+        if sentence && (byte == 46 || byte == 33 || byte == 63) && i + 1 < text.len() && text.byte(i + 1) == 32 {
+            let token = text[word..i + 1]
+            let abbreviation = token == "Mr." || token == "Mrs." || token == "Ms." || token == "Dr." ||
+                token == "e.g." || token == "i.e." || token == "etc." || token == "vs."
+            let part = text[start..i + 1].clone()
+            if (out.is_empty() || out.ends_with("\n")) && part.starts_with(".") { out.push("\\&") }
+            out.push(man_escape(part, false))
+            out.push(if abbreviation { "\\ " } else { "\n" })
+            i = i + 2
+            start = i
+            word = i
+            continue
+        }
+        if byte == 32 || byte == 9 || byte == 10 { word = i + 1 }
+        i = i + 1
+    }
+    let tail = text[start..text.len()].clone()
+    if out.is_empty() || out.ends_with("\n") {
+        if tail.starts_with(".") { out.push("\\&") }
+        else if tail.starts_with(" ") && !out.is_empty() { out.push("\\") }
+    }
+    out.push(man_escape(tail, false))
+}
+
+fn man_font(bold: bool, italic: bool) -> str {
+    if bold && italic { "BI" } else if bold { "B" } else if italic { "I" } else { "R" }
+}
+
+fn man_link_address(text: str) -> str {
+    text.replace("\\", "%5C").replace("\r", "%0D").replace("\n", "%0A")
+        .replace("\t", "%09").replace(" ", "%20")
+}
+
+fn man_nodes(nodes: Vec<HtmlNode>, bold: bool, italic: bool, sentence: bool, mut out: str) {
+    let after_break = false
+    for node in nodes {
+        let skip_newline = after_break
+        after_break = node.name == "br"
+        match node.name {
+            "" => {
+                let text = if skip_newline && node.text.starts_with("\n") { node.text[1..node.text.len()].clone() }
+                    else { node.text.clone() }
+                man_text(text, sentence, mut out)
+            },
+            "strong" | "b" | "em" | "i" => {
+                let next_bold = bold || node.name == "strong" || node.name == "b"
+                let next_italic = italic || node.name == "em" || node.name == "i"
+                out.push("\\f[${man_font(next_bold, next_italic)}]")
+                man_nodes(node.children, next_bold, next_italic, sentence, mut out)
+                out.push("\\f[${man_font(bold, italic)}]")
+            },
+            "code" => {
+                let code = ""
+                for child in node.children { code.push(child.text) }
+                out.push("\\f[CR]${man_escape(code, false)}\\f[${man_font(bold, italic)}]")
+            },
+            "br" => out.push("\n.PD 0\n.P\n.PD\n"),
+            "a" => {
+                let url = html_attribute(node, "href")
+                if html_attribute(node, "class") == "footnote-ref" && url.starts_with("#fn") {
+                    out.push("[${url[3..url.len()]}]")
+                } else {
+                    let body = ""
+                    man_nodes(node.children, bold, italic, false, mut body)
+                    if url.starts_with("mailto:") || url.contains("://") {
+                        let mail = url.starts_with("mailto:")
+                        let address = if mail { url[7..url.len()].clone() } else { url.clone() }
+                        let enter = if mail { ".MT" } else { ".UR" }
+                        let leave = if mail { ".ME" } else { ".UE" }
+                        out.push("\\c\n$enter ${man_link_address(address)}\n")
+                        if !body.is_empty() && body != url { out.push("$body\n") }
+                        out.push("$leave \\c\n")
+                    } else { out.push(body) }
+                }
+            },
+            "img" => {
+                let alt = html_attribute(node, "alt")
+                let label = if alt.is_empty() { "image" } else { man_escape(alt, false) }
+                out.push("[IMAGE: $label]")
+            },
+            "del" | "s" | "strike" => {
+                out.push("[STRIKEOUT:")
+                man_nodes(node.children, bold, italic, false, mut out)
+                out.push("]")
+            },
+            "sup" | "sub" => {
+                let marker = if node.name == "sup" { "^" } else { "~" }
+                out.push(marker)
+                man_nodes(node.children, bold, italic, false, mut out)
+                out.push(marker)
+            },
+            _ => man_nodes(node.children, bold, italic, sentence, mut out),
+        }
+    }
+}
+
+fn man_inline(text: str, markdown: bool, sentence: bool, mut notes: NoteState) -> str {
+    let out = ""
+    if !markdown {
+        man_text(text, sentence, mut out)
+        return out
+    }
+    let prepared = inline_render(text, true, 0, mut notes)
+    let cursor: u64 = 0
+    let ancestors: Vec<str> = []
+    let nodes = html_nodes(prepared, mut cursor, mut ancestors)
+    man_nodes(nodes, false, false, sentence, mut out)
+    out
+}
+
+fn man_end_line(mut out: str) {
+    if !out.ends_with("\n") { out.push("\n") }
+}
+
+fn man_table(block: Block, markdown: bool, mut notes: NoteState, mut out: str) {
+    out.push(".PP\n.TS\ntab(@);\n")
+    for i in 0..block.align.len() {
+        if i > 0 { out.push(" ") }
+        out.push(match block.align[i] {
+            .Default | .Left => "l",
+            .Center => "c",
+            .Right => "r",
+        })
+    }
+    out.push(".\n")
+    for row_index in 0..block.rows.len() {
+        if row_index == 0 && !block.table_header { continue }
+        let row = block.rows[row_index]
+        for i in 0..block.align.len() {
+            if i > 0 { out.push("@") }
+            out.push("T{\n")
+            if i < row.len() {
+                let content = man_inline(row[i], markdown, true, mut notes)
+                if content == "T}" { out.push("\\&") }
+                out.push(content)
+            }
+            out.push("\nT}")
+        }
+        out.push("\n")
+        if row_index == 0 && block.table_header { out.push("_\n") }
+    }
+    out.push(".TE\n")
+}
+
+fn man_blocks(blocks: Vec<Block>, markdown: bool, leading: bool, mut notes: NoteState, mut out: str) {
+    let previous: Option<BlockKind> = .None
+    for block in blocks {
+        let text = std.text.join(block.lines, if markdown { "\n" } else { " " })
+        match block.kind {
+            .RawHtml => { man_blocks(block.children, markdown, leading, mut notes, mut out) },
+            .Paragraph => {
+                let figure = false
+                if markdown && !block.html_origin && text.starts_with("![") {
+                    if link_target(text, 1) is .Some(target) {
+                        if target.end == text.len() && !target.label.is_empty() {
+                            let label = man_inline(target.label, true, false, mut notes)
+                            out.push("[IMAGE: $label]\n$label\n")
+                            figure = true
+                        }
+                    }
+                }
+                if !figure {
+                    if previous != .Some(.Heading) && (previous.is_some() || !leading) { out.push(".PP\n") }
+                    out.push(man_inline(text, markdown, true, mut notes))
+                    man_end_line(mut out)
+                }
+            },
+            .Heading => {
+                let macro_name = if block.level == 1 { ".SH" } else { ".SS" }
+                out.push("$macro_name ${man_inline(text, markdown, false, mut notes)}")
+                man_end_line(mut out)
+            },
+            .Code => {
+                out.push(".IP\n.EX\n")
+                for line in block.lines {
+                    if line.starts_with(".") { out.push("\\&") }
+                    out.push("${man_escape(line, true)}\n")
+                }
+                out.push(".EE\n")
+            },
+            .Quote => {
+                out.push(".RS\n")
+                man_blocks(block.children, markdown, false, mut notes, mut out)
+                out.push(".RE\n")
+            },
+            .BulletList | .OrderedList => {
+                let ordered = block.kind == .OrderedList
+                let marker = if block.info == "OneParen" { ")" } else { "." }
+                let number = block.level
+                let last = if block.items.is_empty() { number } else { number + block.items.len() - 1 }
+                let last_text = "$last"
+                let width: u64 = if ordered { last_text.len() + 2 } else { 2 }
+                for item in block.items {
+                    if ordered {
+                        let digits = "$number"
+                        out.push(".IP \"")
+                        for _ in digits.len()..last_text.len() { out.push(" ") }
+                        out.push("$digits$marker\" $width\n")
+                        number = number + 1
+                    } else { out.push(".IP \\(bu 2\n") }
+                    if item.len() == 1 {
+                        man_blocks(item, markdown, true, mut notes, mut out)
+                    } else if !item.is_empty() {
+                        if item[0].kind == .Paragraph {
+                            out.push(man_inline(std.text.join(item[0].lines, "\n"), markdown, true, mut notes))
+                            man_end_line(mut out)
+                        } else {
+                            man_blocks([item[0].clone()], markdown, true, mut notes, mut out)
+                        }
+                        out.push(".RS $width\n")
+                        let remainder: Vec<Block> = []
+                        for i in 1..item.len() { remainder.push(item[i].clone()) }
+                        man_blocks(remainder, markdown, false, mut notes, mut out)
+                        out.push(".RE\n")
+                    }
+                }
+            },
+            .Rule => out.push(".PP\n   *   *   *   *   *\n"),
+            .Table => man_table(block, markdown, mut notes, mut out),
+            .Figure => {
+                if link_target(text, 1) is .Some(target) {
+                    let label = if target.label.is_empty() { "image" } else { man_inline(target.label, true, false, mut notes) }
+                    out.push("[IMAGE: $label]\n")
+                    if !block.children.is_empty() {
+                        man_blocks(block.children, markdown, true, mut notes, mut out)
+                    }
+                }
+            },
+        }
+        previous = .Some(block.kind)
+    }
+}
+
+fn man_header_arg(text: str, mut notes: NoteState) -> str {
+    man_inline(text, true, false, mut notes).replace("\n", " ").replace("\"", "\\(dq")
+}
+
+fn write_man(blocks: Vec<Block>, markdown: bool, standalone: bool, metadata: Map<str, str>, mut notes: NoteState) -> str {
+    let out = ""
+    if standalone {
+        let title = metadata.get("title") ?? ""
+        let section = metadata.get("section") ?? ""
+        let suffix = title.find("(") ?? title.len()
+        if title.ends_with(")") && suffix + 1 < title.len() {
+            if section.is_empty() { section = title[suffix + 1..title.len() - 1].clone() }
+            title = title[0..suffix].trim()
+        }
+        let date = metadata.get("date") ?? ""
+        let footer = metadata.get("footer") ?? ""
+        let header = metadata.get("header") ?? ""
+        out.push(".\\\" Generated by blutdoc\n.\\\"\n")
+        out.push(".TH \"${man_header_arg(title, mut notes)}\" \"${man_header_arg(section, mut notes)}\" \"${man_header_arg(date, mut notes)}\" \"${man_header_arg(footer, mut notes)}\"")
+        if !header.is_empty() { out.push(" \"${man_header_arg(header, mut notes)}\"") }
+        out.push("\n")
+    }
+    man_blocks(blocks, markdown, false, mut notes, mut out)
+    if !notes.order.is_empty() {
+        out.push(".SH NOTES\n")
+        let nested = NoteState {}
+        for i in 0..notes.order.len() {
+            let source = notes.definitions.get(notes.order[i]) ?? ""
+            out.push(".SS [${i + 1}]\n")
+            man_blocks(read_document(source, true), true, false, mut nested, mut out)
+        }
+    }
+    if standalone {
+        let author = metadata.get("author") ?? ""
+        if !author.is_empty() { out.push(".SH AUTHORS\n${man_inline(author, true, false, mut notes)}.\n") }
+    }
+    out
+}

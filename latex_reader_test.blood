@@ -1,0 +1,36 @@
+namespace blutdoc
+
+test "LaTeX input keeps preamble metadata, heading IDs and inline formatting" {
+    let source = "\\documentclass{article}\n\\usepackage{hyperref}\n\\title{Title \\emph{em}}\n\\author{Someone}\n\\date{2026}\n\\begin{document}\n\\maketitle\n\\section{First}\\label{sec:first}\nThis is \\textbf{bold}, \\emph{italic}, \\texttt{a b}, and \\href{https://example.org}{link}.\n\n\\subsection*{A subsection}\n\\end{document}\n"
+    let meta: Map<str, str> = Map.new()
+    let blocks = read_latex(source, mut meta)
+    assert (meta.get("title") ?? "") == "Title *em*"
+    assert (meta.get("author") ?? "") == "Someone"
+    assert (meta.get("date") ?? "") == "2026"
+    let expected = "<h1 id=\"sec:first\">First</h1>\n<p>This is <strong>bold</strong>, <em>italic</em>, <code>a b</code>, and <a href=\"https://example.org\">link</a>.</p>\n<h2 class=\"unnumbered\" id=\"a-subsection\">A subsection</h2>\n"
+    assert write_document(blocks, .Html, true) == expected
+}
+
+test "LaTeX lists, quotations and verbatim remain separate blocks" {
+    let source = "\\begin{itemize}\n\\item One\n\\item Two\n  \\begin{enumerate}\n  \\item Inner\n  \\end{enumerate}\n\\item Three\n\\end{itemize}\n\n\\begin{quote}\nQuoted \\textit{paragraph}.\n\\end{quote}\n\n\\begin{verbatim}\n  <raw> \\example\n\\end{verbatim}\n"
+    let meta: Map<str, str> = Map.new()
+    let blocks = read_latex(source, mut meta)
+    assert blocks.len() == 3
+    let expected = "<ul>\n<li><p>One</p></li>\n<li><p>Two</p>\n<ol>\n<li><p>Inner</p></li>\n</ol></li>\n<li><p>Three</p></li>\n</ul>\n<blockquote>\n<p>Quoted <em>paragraph</em>.</p>\n</blockquote>\n<pre><code>  &lt;raw&gt; \\example</code></pre>\n"
+    assert write_document(blocks, .Html, true) == expected
+}
+
+test "LaTeX chapter hierarchy normalizes TeX punctuation and escaped punctuation" {
+    let source = "\\chapter{Title}\n\\section{A}\n\\paragraph*{P}\nText~with \\& \\% \\_ and --- ``quote''."
+    let meta: Map<str, str> = Map.new()
+    let expected = "<h1 id=\"title\">Title</h1>\n<h2 id=\"a\">A</h2>\n<h5 class=\"unnumbered\" id=\"p\">P</h5>\n<p>Text with &amp; % _ and — “quote”.</p>\n"
+    assert write_document(read_latex(source, mut meta), .Html, true) == expected
+}
+
+test "LaTeX enumerators and inline verbatim retain their values" {
+    let source = "Keep \\verb|a%b| literally and \\href{https://example.org/?a=1\\&b=2}{follow}.\n\n\\begin{enumerate}\n\\setcounter{enumi}{2}\n\\item A\n\\item B\n\\end{enumerate}\n"
+    let meta: Map<str, str> = Map.new()
+    let blocks = read_latex(source, mut meta)
+    let expected = "<p>Keep <code>a%b</code> literally and <a href=\"https://example.org/?a=1&amp;b=2\">follow</a>.</p>\n<ol start=\"3\">\n<li><p>A</p></li>\n<li><p>B</p></li>\n</ol>\n"
+    assert write_document(blocks, .Html, true) == expected
+}

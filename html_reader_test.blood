@@ -1,0 +1,73 @@
+namespace blutdoc
+
+test "HTML input reads document structure and inline formatting" {
+    let source = "<!doctype html><html><head><title>Discarded</title><style>p {color: red}</style></head><body><h1 id=\"Custom\">Title</h1><p>Hello <strong>bold</strong>, <em>small</em>, <code>n</code>, <a href='/path' title='Info'>link</a>.</p><ol start=4><li>First<li>Second</ol><blockquote><p>Quoted<br>again</p></blockquote><hr><pre><code>  x &lt; 2\n</code></pre></body></html>"
+    let expected = "<h1 id=\"Custom\">Title</h1>\n<p>Hello <strong>bold</strong>, <em>small</em>, <code>n</code>, <a href=\"/path\" title=\"Info\">link</a>.</p>\n<ol start=\"4\">\n<li>First</li>\n<li>Second</li>\n</ol>\n<blockquote>\n<p>Quoted<br />\nagain</p>\n</blockquote>\n<hr />\n<pre><code>  x &lt; 2</code></pre>\n"
+    let blocks = read_html(source)
+    assert write_document(blocks, .Html, true) == expected
+    assert write_document(blocks, .Plain, true) == "Title\n\nHello bold, small, n, link.\n\n4.  First\n5.  Second\n\n  Quoted\n  again\n\n------------------------------------------------------------------------\n\n      x < 2\n"
+}
+
+test "HTML input decodes entities, omits script, and recovers optional end tags" {
+    let source = "<!-- top --><P>A&nbsp;B &#x1f680; &#233; &amp; &copy; <p>Literal *stars* and 1 < 2<script>if (x < y) {}<p>broken</script><ul><li>one<ul><li>inner</ul><li>two</ul>"
+    let expected = "<p>A B 🚀 é &amp; ©</p>\n<p>Literal *stars* and 1 &lt; 2</p>\n<ul>\n<li>one\n<ul>\n<li>inner</li>\n</ul></li>\n<li>two</li>\n</ul>\n"
+    assert write_document(read_html(source), .Html, true) == expected
+}
+
+test "HTML input does not promote a paragraph image into a figure" {
+    let source = "<p><img src='photo.png' alt='a &amp; b'></p>"
+    assert write_document(read_html(source), .Html, true) == "<p><img src=\"photo.png\" alt=\"a &amp; b\" /></p>\n"
+}
+
+test "HTML input handles headerless tables and column alignment" {
+    let source = "<table><tr><td style='text-align: right'>One<td>Two<tr><td>Three<td>Four</table>"
+    let expected = "<table>\n<tbody>\n<tr>\n<td style=\"text-align: right;\">One</td>\n<td>Two</td>\n</tr>\n<tr>\n<td style=\"text-align: right;\">Three</td>\n<td>Four</td>\n</tr>\n</tbody>\n</table>\n"
+    assert write_document(read_html(source), .Html, true) == expected
+}
+
+test "HTML figures preserve distinct captions, alt text, and identifiers" {
+    let source = "<figure id='f'><img src='cat.png' alt='plain cat' title='the title'><figcaption><p>Caption <em>text</em></p></figcaption></figure><figure><img src='bird.png' alt='Bird'></figure>"
+    let expected = "<figure id=\"f\">\n<img src=\"cat.png\" title=\"the title\" alt=\"plain cat\" />\n<figcaption><p>Caption <em>text</em></p></figcaption>\n</figure>\n<figure>\n<img src=\"bird.png\" alt=\"Bird\" />\n</figure>\n"
+    let blocks = read_html(source)
+    assert write_document(blocks, .Html, true) == expected
+    assert write_document(blocks, .Markdown, true) == "![Caption *text*](cat.png \"the title\"){#f alt=\"plain cat\"}\n\n![](bird.png){alt=\"Bird\"}\n"
+}
+
+test "HTML input preserves mixed emphasis nesting" {
+    let source = "<p><strong><em>Both</em></strong> and <em>outer <strong>bold</strong> text</em>.</p>"
+    assert write_document(read_html(source), .Html, true) == source.replace("</p>", "</p>\n")
+}
+
+test "HTML input preserves naked list item text beside explicit paragraphs" {
+    let source = "<ul><li>before<p>after</p><li>second</ul><blockquote>plain quote</blockquote>"
+    let expected = "<ul>\n<li><p>before</p>\n<p>after</p></li>\n<li>second</li>\n</ul>\n<blockquote>\nplain quote\n</blockquote>\n"
+    assert write_document(read_html(source), .Html, true) == expected
+}
+
+test "HTML input decodes broad named and numeric references once" {
+    let source = "<p>&#x80; &#x91; &amp;amp; &NotEqualTilde; &#65 &copy</p>"
+    assert write_document(read_html(source), .Html, true) == "<p>€ ‘ &amp;amp; ≂̸ A ©</p>\n"
+}
+
+test "HTML input preserves consecutive and trailing line breaks" {
+    let source = "<p>one<br/><br/>two<br></p>"
+    assert write_document(read_html(source), .Html, true) == "<p>one<br />\n<br />\ntwo<br />\n</p>\n"
+}
+
+test "bare HTML pre preserves spaces and lines without code markup" {
+    let source = "<pre>  a  b\n\n  c</pre>"
+    let expected = "  a  b<br />\n<br />\n  c\n"
+    assert write_document(read_html(source), .Html, true) == expected
+}
+
+test "HTML figures hide repeated caption text from assistive technologies" {
+    let source = "<figure><img src='a.png' alt='A'><figcaption><em>A</em></figcaption></figure>"
+    let expected = "<figure>\n<img src=\"a.png\" alt=\"A\" />\n<figcaption aria-hidden=\"true\"><em>A</em></figcaption>\n</figure>\n"
+    assert write_document(read_html(source), .Html, true) == expected
+}
+
+test "HTML headings and code blocks carry explicit attributes" {
+    let source = "<h2 id='heading' class='one two' data-extra='x'>Heading</h2><pre id='sample'><code class='language-python example'>x</code></pre>"
+    let expected = "<h2 class=\"one two\" data-extra=\"x\" id=\"heading\">Heading</h2>\n<pre id=\"sample\" class=\"python example\"><code>x</code></pre>\n"
+    assert write_document(read_html(source), .Html, true) == expected
+}

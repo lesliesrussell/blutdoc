@@ -1,0 +1,97 @@
+namespace blutdoc
+
+test "Markdown converts to an HTML fragment" {
+    let source = "# Héllo, *world*!\r\n\r\nA **strong** [link](https://example.org?a=1&b=2).\r\n\r\n- First\r\n- Second\r\n\r\n~~~txt\r\n  <example>\r\n~~~\r\n"
+    let expected = "<h1 id=\"héllo-world\">Héllo, <em>world</em>!</h1>\n<p>A <strong>strong</strong> <a href=\"https://example.org?a=1&amp;b=2\">link</a>.</p>\n<ul>\n<li>First</li>\n<li>Second</li>\n</ul>\n<pre class=\"txt\"><code>  &lt;example&gt;</code></pre>\n"
+    assert write_document(read_document(source, true), .Html, true) == expected
+}
+
+test "duplicate headings receive unique identifiers" {
+    let source = "One\n===\n\n# One\n\n# One-1"
+    let expected = "<h1 id=\"one\">One</h1>\n<h1 id=\"one-1\">One</h1>\n<h1 id=\"one-1-1\">One-1</h1>\n"
+    assert write_document(read_document(source, true), .Html, true) == expected
+}
+
+test "plain input preserves Markdown punctuation" {
+    let source = "# a & **b**\n\n<raw>"
+    let expected = "<p># a &amp; **b**</p>\n<p>&lt;raw&gt;</p>\n"
+    assert write_document(read_document(source, false), .Html, false) == expected
+}
+
+test "Markdown output uses a fence longer than the code's backtick runs" {
+    let source = "~~~txt\n````\n~~~\n"
+    let expected = "`````txt\n````\n`````\n"
+    assert write_document(read_document(source, true), .Markdown, true) == expected
+}
+
+test "native PDF escapes text and records a cross-reference table" {
+    assert pdf_string("é (x)\\") == "(\\351 \\(x\\)\\\\)"
+    let pdf = write_pdf(read_document("# Hello", true), true)
+    assert pdf.starts_with("%PDF-1.4\n")
+    assert pdf.contains("(Hello) Tj")
+    assert pdf.contains("xref\n0 6\n")
+    assert pdf.ends_with("%%EOF\n")
+}
+
+test "images and links preserve their labels and titles" {
+    let source = "A ![*cat* & dog](cat.png \"A title\") and [link](<a b> 'a title').\n\n![A *cat*](cat.png)"
+    let expected = "<p>A <img src=\"cat.png\" title=\"A title\" alt=\"cat &amp; dog\" /> and <a href=\"a%20b\" title=\"a title\">link</a>.</p>\n<figure>\n<img src=\"cat.png\" alt=\"A cat\" />\n<figcaption aria-hidden=\"true\">A <em>cat</em></figcaption>\n</figure>\n"
+    assert write_document(read_document(source, true), .Html, true) == expected
+    assert write_document(read_document(source, true), .Plain, true) == "A [cat & dog] and link.\n\n[A cat]\n"
+}
+
+test "Markdown distinguishes hard breaks from soft wraps" {
+    let source = "a  \nb\\\nc\nd"
+    assert write_document(read_document(source, true), .Html, true) == "<p>a<br />\nb<br />\nc d</p>\n"
+    assert write_document(read_document(source, true), .Plain, true) == "a\nb\nc d\n"
+}
+
+test "pipe tables preserve alignment, escaped pipes, and missing cells" {
+    let source = "| A | B | C |\n| :-- | :-: | --: |\n| a\\|b | `c|d` | *e* | extra |\n| f | g |\n"
+    let expected = "<table>\n<thead>\n<tr>\n<th style=\"text-align: left;\">A</th>\n<th style=\"text-align: center;\">B</th>\n<th style=\"text-align: right;\">C</th>\n</tr>\n</thead>\n<tbody>\n<tr>\n<td style=\"text-align: left;\">a|b</td>\n<td style=\"text-align: center;\"><code>c|d</code></td>\n<td style=\"text-align: right;\"><em>e</em></td>\n</tr>\n<tr>\n<td style=\"text-align: left;\">f</td>\n<td style=\"text-align: center;\">g</td>\n<td style=\"text-align: right;\"></td>\n</tr>\n</tbody>\n</table>\n"
+    let blocks = read_document(source, true)
+    assert write_document(blocks, .Html, true) == expected
+    assert write_document(blocks, .Plain, true) == "  A       B     C\n  ----- ----- ---\n  a|b    c|d    e\n  f       g   \n"
+    let regenerated = write_document(blocks, .Markdown, true)
+    assert write_document(read_document(regenerated, true), .Html, true) == expected
+}
+
+test "invalid table separators remain paragraph text" {
+    let source = "A | B\n: | ---\n"
+    assert write_document(read_document(source, true), .Html, true) == "<p>A | B : | ---</p>\n"
+}
+
+test "a code span closes only on a backtick run of equal length" {
+    let source = "`` one ``` two ``"
+    assert inline_text(source, true, 0) == "<code>one ``` two</code>"
+}
+
+test "nested block quotes retain block structure and share heading identifiers" {
+    let source = "> # Shared\n>\n> A paragraph.\n>\n> > An inner quote.\n> >\n> > - A list item.\n>\n> ~~~\n>   preserved indentation\n> ~~~\n\n# Shared\n"
+    let expected = "<blockquote>\n<h1 id=\"shared\">Shared</h1>\n<p>A paragraph.</p>\n<blockquote>\n<p>An inner quote.</p>\n<ul>\n<li>A list item.</li>\n</ul>\n</blockquote>\n<pre><code>  preserved indentation</code></pre>\n</blockquote>\n<h1 id=\"shared-1\">Shared</h1>\n"
+    let blocks = read_document(source, true)
+    assert write_document(blocks, .Html, true) == expected
+    assert write_document(blocks, .Plain, true) == "  Shared\n\n  A paragraph.\n\n    An inner quote.\n\n    - A list item.\n\n        preserved indentation\n\nShared\n"
+    assert write_document(read_document(write_document(blocks, .Markdown, true), true), .Html, true) == expected
+    assert write_pdf(blocks, true).contains("(    An inner quote.) Tj")
+}
+
+test "block quote continuation ends at an unmarked blank line" {
+    let source = ">one\ntwo\n>three\n\nOutside.\n\n>\n"
+    assert write_document(read_document(source, true), .Html, true) == "<blockquote>\n<p>one two three</p>\n</blockquote>\n<p>Outside.</p>\n<blockquote>\n\n</blockquote>\n"
+}
+
+test "nested lists preserve tight and loose paragraphs" {
+    let source = "- First\n  - Nested\n  - Another\n- Second\n\n  Extra paragraph.\n\n3. Ordered\n   1. Inner\n4. Last\n"
+    let expected = "<ul>\n<li><p>First</p>\n<ul>\n<li>Nested</li>\n<li>Another</li>\n</ul></li>\n<li><p>Second</p>\n<p>Extra paragraph.</p></li>\n</ul>\n<ol start=\"3\" type=\"1\">\n<li>Ordered\n<ol type=\"1\">\n<li>Inner</li>\n</ol></li>\n<li>Last</li>\n</ol>\n"
+    let blocks = read_document(source, true)
+    assert write_document(blocks, .Html, true) == expected
+    assert write_document(blocks, .Plain, true) == "- First\n\n  - Nested\n  - Another\n\n- Second\n\n  Extra paragraph.\n\n3.  Ordered\n    1.  Inner\n4.  Last\n"
+    assert write_document(read_document(write_document(blocks, .Markdown, true), true), .Html, true) == expected
+}
+
+test "lists support empty items and parenthesized ordered markers" {
+    let source = "3) A\n4) B\n\n-\n- end"
+    let expected = "<ol start=\"3\" type=\"1\">\n<li>A</li>\n<li>B</li>\n</ol>\n<ul>\n<li></li>\n<li>end</li>\n</ul>\n"
+    assert write_document(read_document(source, true), .Html, true) == expected
+}

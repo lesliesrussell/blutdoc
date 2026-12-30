@@ -1,0 +1,266 @@
+namespace blutdoc
+
+fn read_metadata(source: str, mut metadata: Map<str, str>) {
+    let lines = source.lines()
+    let i: u64 = 0
+    while i < lines.len() {
+        let line = lines[i]
+        i = i + 1
+        if line.is_empty() || line.starts_with("#") || line.starts_with(" ") || line.starts_with("\t") { continue }
+        let sep = line.find(":") ?? line.len()
+        if sep == 0 || sep == line.len() { continue }
+        let key = line[0..sep].trim()
+        let value = line[sep + 1..line.len()].trim()
+        if value == "|" || value == "|-" || value == ">" || value == ">-" ||
+            (value.is_empty() && (key == "bibliography" || key == "author")) {
+            let joined = ""
+            while i < lines.len() && indentation(lines[i]) > 0 {
+                let part = lines[i].trim()
+                if !joined.is_empty() { joined.push(if value.starts_with(">") { " " } else { "\n" }) }
+                if value.is_empty() && part.starts_with("- ") { joined.push(yaml_scalar(part[2..part.len()])) }
+                else { joined.push(part) }
+                i = i + 1
+            }
+            metadata.insert(move key, move joined)
+        } else {
+            metadata.insert(move key, yaml_scalar(value))
+        }
+    }
+}
+
+fn front_matter(source: str, mut metadata: Map<str, str>) -> str {
+    let start = if source.starts_with("---\n") { 4 } else { return source.clone() }
+    let cursor = start
+    while cursor < source.len() {
+        let end = source.find_from("\n", cursor) ?? source.len()
+        let line = source[cursor..end]
+        if line == "---" || line == "..." {
+            read_metadata(source[start..cursor], mut metadata)
+            let end_of_metadata = std.num.min(end + 1, source.len())
+            return source[end_of_metadata..source.len()].clone()
+        }
+        cursor = end + 1
+    }
+    source.clone()
+}
+
+fn included_text(paths: Vec<str>) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let output = ""
+    for path in paths {
+        let fragment = std.sys.Fs.read_text(path)?
+        output.push(fragment)
+        if !fragment.ends_with("\n") { output.push("\n") }
+    }
+    output
+}
+
+struct TemplateBranch {
+    otherwise: u64,
+    end: u64,
+    after: u64,
+}
+
+fn template_branch(template: str, start: u64, loop_block: bool) -> Option<TemplateBranch> {
+    let cursor = start
+    let depth: u64 = 0
+    let otherwise = template.len()
+    while cursor < template.len() {
+        let dollar = template.find_from("$", cursor) ?? template.len()
+        if dollar == template.len() { break }
+        let end = template.find_from("$", dollar + 1) ?? template.len()
+        if end == template.len() { break }
+        let token = template[dollar + 1..end]
+        if (token.starts_with("if(") || token.starts_with("for(")) && token.ends_with(")") { depth = depth + 1 }
+        else if token == "endif" || token == "endfor" {
+            if depth == 0 {
+                if (token == "endfor") != loop_block { return .None }
+                return .Some(TemplateBranch { otherwise, end: dollar, after: end + 1 })
+            }
+            depth = depth - 1
+        } else if token == (if loop_block { "sep" } else { "else" }) && depth == 0 && otherwise == template.len() {
+            otherwise = dollar
+        }
+        cursor = end + 1
+    }
+    .None
+}
+
+fn apply_template(template: str, values: Map<str, str>) -> str {
+    template_text(template, values, Map.new<str, Vec<str>>(), 0)
+}
+
+fn template_text(template: str, values: Map<str, str>, lists: Map<str, Vec<str>>, depth: u64) -> str {
+    if depth >= 64 { return template.clone() }
+    let output = ""
+    let cursor: u64 = 0
+    while cursor < template.len() {
+        let start = template.find_from("$", cursor) ?? template.len()
+        output.push(template[cursor..start])
+        if start == template.len() { break }
+        let end = template.find_from("$", start + 1) ?? template.len()
+        if end == template.len() {
+            output.push(template[start..end])
+            break
+        }
+        let key = template[start + 1..end]
+        cursor = end + 1
+        if key.is_empty() { output.push("$"); continue }
+        if key.starts_with("if(") && key.ends_with(")") {
+            if template_branch(template, cursor, false) is .Some(branch) {
+                let name = key[3..key.len() - 1]
+                let value = values.get(name) ?? ""
+                if ((!value.is_empty() && value != "false") || (lists.get(name) ?? []).len() > 0) {
+                    let selected_end = std.num.min(branch.otherwise, branch.end)
+                    output.push(template_text(template[cursor..selected_end].clone(), values, lists, depth + 1))
+                } else if branch.otherwise < branch.end {
+                    output.push(template_text(template[branch.otherwise + 6..branch.end].clone(), values, lists, depth + 1))
+                }
+                cursor = branch.after
+                continue
+            }
+        }
+        if key.starts_with("for(") && key.ends_with(")") {
+            if template_branch(template, cursor, true) is .Some(branch) {
+                let name = key[4..key.len() - 1].clone()
+                let items: Vec<str> = lists.get(name) ?? if values.contains(name) { [values.get(name) ?? ""] } else { [] }
+                let item_end = std.num.min(branch.otherwise, branch.end)
+                for i in 0..items.len() {
+                    if i > 0 && branch.otherwise < branch.end {
+                        output.push(template_text(template[branch.otherwise + 5..branch.end].clone(), values, lists, depth + 1))
+                    }
+                    let vars = values.clone()
+                    vars.insert(name.clone(), items[i].clone())
+                    output.push(template_text(template[cursor..item_end].clone(), vars, lists, depth + 1))
+                }
+                cursor = branch.after
+                continue
+            }
+        }
+        if values.get_view(key) is .Some(value) { output.push(value) }
+    }
+    output
+}
+
+fn standalone_html(body: str, toc: str, options: Options, mut metadata: Map<str, str>) -> str needs { std.sys.Fs } fails { UsageError, std.sys.IoError, std.Malformed } {
+    for key in options.variables.keys_view() { metadata.insert(key.clone(), options.variables.get(key) ?? "") }
+    let title = metadata.get("title") ?? ""
+    let page_title = metadata.get("pagetitle") ?? if title.is_empty() { "Untitled" } else { title.clone() }
+    let full_title = if options.title_prefix.is_empty() { page_title.clone() } else { "${options.title_prefix} – $page_title" }
+    let lang = metadata.get("lang") ?? "en"
+    let header = included_text(options.header)?
+    let before = included_text(options.before)?
+    let after = included_text(options.after)?
+    let styles = ""
+    for css in options.css {
+        let url = if options.embed_resources {
+            if css.contains("://") || css.starts_with("//") {
+                fail UsageError { message: "resource embedding currently requires a local stylesheet: '$css'" }
+            }
+            let bytes = std.sys.Fs.read(document_resource(css, options)?)?
+            "data:text/css;base64,${std.enc.base64_str(bytes, .Standard)}"
+        } else { html_escape(css) }
+        styles.push("<link rel=\"stylesheet\" href=\"$url\" />\n")
+    }
+
+    if !options.template.is_empty() {
+        let keys = metadata.keys_view().to_vec()
+        for key in keys {
+            let text = metadata.get(key) ?? ""
+            let value = if options.variables.contains(key) { move text } else { html_escape(text) }
+            metadata.insert(key.clone(), move value)
+        }
+        let end = if body.ends_with("\n") { body.len() - 1 } else { body.len() }
+        metadata.insert("body", body[0..end].clone())
+        let toc_end = if toc.ends_with("\n") { toc.len() - 1 } else { toc.len() }
+        metadata.insert("toc", toc[0..toc_end].clone())
+        metadata.insert("table-of-contents", toc[0..toc_end].clone())
+        metadata.insert("lang", html_escape(lang))
+        metadata.insert("id-prefix", html_escape(options.id_prefix))
+        metadata.insert("pagetitle", html_escape(full_title))
+        metadata.insert("header-includes", move header)
+        metadata.insert("include-before", move before)
+        metadata.insert("include-after", move after)
+        metadata.insert("css", move styles)
+        let file = options.template.clone()
+        if !options.data_dir.is_empty() && !std.sys.Fs.exists(file)? {
+            let directory = std.path.join(options.data_dir, "templates")
+            file = std.path.join(directory, options.template)
+            if !std.sys.Fs.exists(file)? && !file.ends_with(".html") { file.push(".html") }
+        }
+        let lists: Map<str, Vec<str>> = Map.new()
+        for key in options.variable_lists.keys_view() {
+            lists.insert(key.clone(), options.variable_lists.get(key) ?? [])
+        }
+        if !lists.contains("css") {
+            let stylesheet_urls: Vec<str> = []
+            for css in options.css { stylesheet_urls.push(html_escape(css)) }
+            lists.insert("css", move stylesheet_urls)
+        }
+        return template_text(std.sys.Fs.read_text(file)?, metadata, lists, 0)
+    }
+
+    let navigation = if toc.is_empty() { "" } else {
+        "<nav id=\"${html_escape(options.id_prefix)}TOC\" role=\"doc-toc\">\n$toc</nav>\n"
+    }
+    let title_block = ""
+    if !title.is_empty() {
+        title_block.push("<header id=\"title-block-header\">\n<h1 class=\"title\">${inline_text(title, true, 0)}</h1>\n")
+        for field in ["subtitle", "author", "date"] {
+            let text = metadata.get(field) ?? ""
+            for line in text.lines() {
+                if !line.is_empty() { title_block.push("<p class=\"$field\">${inline_text(line, true, 0)}</p>\n") }
+            }
+        }
+        title_block.push("</header>\n")
+    }
+    if body.contains("<div class=\"sourceCode\"") {
+        styles.push("<style>\npre.sourceCode{overflow:auto;padding:.8em;background:#f6f8fa;color:#24292f}\n")
+        styles.push(".sourceCode .kw,.sourceCode .cf{color:#8250df;font-weight:600}\n")
+        styles.push(".sourceCode .st,.sourceCode .vs{color:#0a3069}.sourceCode .dv,.sourceCode .fl{color:#0550ae}\n")
+        styles.push(".sourceCode .co{color:#57606a;font-style:italic}.sourceCode .dt,.sourceCode .va{color:#953800}\n</style>\n")
+    }
+    "<!DOCTYPE html>\n<html lang=\"${html_escape(lang)}\">\n<head>\n<meta charset=\"utf-8\" />\n<title>${html_escape(full_title)}</title>\n$styles$header</head>\n<body>\n$before$title_block$navigation$body$after</body>\n</html>\n"
+}
+
+fn html_ascii(source: str) -> str {
+    let result = ""
+    let start: u64 = 0
+    for i in 0..source.len() {
+        if source.byte(i) < 128 || !source.is_char_boundary(i) { continue }
+        result.push(source[start..i])
+        let end = i + 1
+        while end < source.len() && !source.is_char_boundary(end) { end = end + 1 }
+        for scalar in source[i..end].chars() { result.push("&#x${hex_scalar(scalar.to_u64())};") }
+        start = end
+    }
+    result.push(source[start..source.len()])
+    result
+}
+
+fn hex_scalar(value: u64) -> str {
+    let digits = "0123456789ABCDEF"
+    let digit = value % 16
+    let result = if value >= 16 { hex_scalar(value / 16) } else { "" }
+    result.push(digits[digit..digit + 1])
+    result
+}
+
+fn default_html_template() -> str {
+    r#"<!DOCTYPE html>
+<html lang="$lang$">
+<head>
+<meta charset="utf-8" />
+<title>$pagetitle$</title>
+$css$$header-includes$</head>
+<body>
+$include-before$$if(title)$<header id="title-block-header">
+<h1 class="title">$title$</h1>
+</header>
+$endif$$if(toc)$<nav id="$id-prefix$TOC" role="doc-toc">
+$toc$
+</nav>
+$endif$$body$
+$include-after$</body>
+</html>
+"#
+}

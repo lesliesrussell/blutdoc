@@ -1,0 +1,48 @@
+namespace blutdoc
+
+@derive(Copy, Eq)
+enum WrapMode { Auto, None, Preserve }
+
+fn wrap_prose(text: str, width: u64, html: bool) -> str {
+    let output = ""
+    let column: u64 = 0
+    let start: u64 = 0
+    let previous: u8 = 10
+    let in_tag = false
+    let quote: u8 = 0
+    for i in 0..text.len() + 1 {
+        let byte: u8 = if i == text.len() { 10 } else { text.byte(i) }
+        if html && in_tag && i < text.len() {
+            if quote != 0 {
+                if quote == byte { quote = 0 }
+            } else if byte == 34 || byte == 39 { quote = byte }
+            else if byte == 62 { in_tag = false }
+            continue
+        }
+        if html && byte == 60 { in_tag = true }
+        if byte != 32 && byte != 10 { continue }
+        if i > start {
+            let word = text[start..i]
+            let count: u64 = 0
+            for _ in word.chars() { count = count + 1 }
+            if previous == 32 {
+                if column > 0 && column + count + 1 > width {
+                    output.push("\n")
+                    column = 0
+                } else {
+                    output.push(" ")
+                    column = column + 1
+                }
+            }
+            output.push(word)
+            column = column + count
+        }
+        if i < text.len() && byte == 10 {
+            output.push("\n")
+            column = 0
+        }
+        previous = byte
+        start = i + 1
+    }
+    output
+}

@@ -1,0 +1,46 @@
+namespace blutdoc
+
+test "LaTeX renders headings, lists, quotes, and inline markup" {
+    let source = "# Chapter\n\nA **bold** *italic* `code` [link](https://example.com) & a_thing.\n\n> A quote\n\n- first\n- second\n\n3. third\n4. fourth\n\n---\n\n~~~\ncode _ &\n~~~\n\n![Alt](a.png)\n"
+    let expected = "\\section{Chapter}\\label{chapter}\n\nA \\textbf{bold} \\emph{italic} \\texttt{code} \\href{https://example.com}{link} \\& a\\_thing.\n\n\\begin{quote}\nA quote\n\\end{quote}\n\n\\begin{itemize}\n\\tightlist\n\\item\n  first\n\\item\n  second\n\\end{itemize}\n\n\\begin{enumerate}\n\\def\\labelenumi{\\arabic{enumi}.}\n\\setcounter{enumi}{2}\n\\tightlist\n\\item\n  third\n\\item\n  fourth\n\\end{enumerate}\n\n\\begin{center}\\rule{0.5\\linewidth}{0.5pt}\\end{center}\n\n\\begin{verbatim}\ncode _ &\n\\end{verbatim}\n\n\\begin{figure}\n\\centering\n\\pandocbounded{\\includegraphics[keepaspectratio,alt={Alt}]{a.png}}\n\\caption{Alt}\n\\end{figure}\n"
+    assert write_latex(read_document(source, true), true, false) == expected
+}
+
+test "LaTeX tables preserve alignment" {
+    let source = "| a | b |\n|:-|--:|\n| 1 | 2 |\n"
+    let expected = "{\\def\\LTcaptype{none} % do not increment counter\n\\begin{longtable}[]{@{}lr@{}}\n\\toprule\\noalign{}\na & b \\\\\n\\midrule\\noalign{}\n\\endhead\n\\bottomrule\\noalign{}\n\\endlastfoot\n1 & 2 \\\\\n\\end{longtable}\n}\n"
+    assert write_latex(read_document(source, true), true, false) == expected
+}
+
+test "LaTeX standalone wraps the document and protects verbatim boundaries" {
+    let source = "~~~\n\\end{verbatim}\n~~~"
+    let latex = write_latex(read_document(source, true), true, true)
+    assert latex.starts_with("\\documentclass{article}\n")
+    assert latex.contains("\\begin{document}\n")
+    assert latex.contains("\\texttt{\\textbackslash{}end\\{verbatim\\}}\\par\n")
+    assert latex.ends_with("\\end{document}\n")
+}
+
+test "LaTeX preserves internal links and text decorations" {
+    let source = "# Target\n\n[Jump](#target) ~~gone~~ 2^th^ H~2~O"
+    let expected = "\\section{Target}\\label{target}\n\n\\hyperref[target]{Jump} \\st{gone} 2\\textsuperscript{th} H\\textsubscript{2}O\n"
+    assert write_latex(read_document(source, true), true, false) == expected
+}
+
+test "LaTeX decodes text and URL entities and preserves monospace spacing" {
+    let source = "Named &amp; &copy;, numeric &#169; &#xA9;, and `two words` [link](https://example.org/?a=1&amp;b=2)."
+    let expected = "Named \\& ©, numeric © ©, and \\texttt{two\\ words} \\href{https://example.org/?a=1&b=2}{link}.\n"
+    assert write_latex(read_document(source, true), true, false) == expected
+}
+
+test "LaTeX writes HTML figure captions and existing identifiers" {
+    let html = "<figure id=\"ship\"><img src=\"boat.png\" alt=\"A boat\"><figcaption>A <em>boat</em>.</figcaption></figure><h1 id=\"existing\">Heading</h1>"
+    let expected = "\\begin{figure}\n\\centering\n\\pandocbounded{\\includegraphics[keepaspectratio,alt={A boat}]{boat.png}}\n\\caption{A \\emph{boat}.}\\label{ship}\n\\end{figure}\n\n\\section{Heading}\\label{existing}\n"
+    assert write_latex(read_html(html), true, false) == expected
+}
+
+test "LaTeX keeps ordered list delimiters and code hyphens" {
+    let source = "3) ***First*** with `--`\n4) Second"
+    let expected = "\\begin{enumerate}\n\\def\\labelenumi{\\arabic{enumi})}\n\\setcounter{enumi}{2}\n\\tightlist\n\\item\n  \\textbf{\\emph{First}} with \\texttt{-\\/-}\n\\item\n  Second\n\\end{enumerate}\n"
+    assert write_latex(read_document(source, true), true, false) == expected
+}

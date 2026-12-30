@@ -1,0 +1,622 @@
+namespace blutdoc
+
+struct DocxReadLevel {
+    ordered: bool = false,
+    start: u64 = 1,
+    delimiter: str = "Period",
+}
+
+struct DocxReadNumber {
+    base: str = "",
+    levels: Map<u64, DocxReadLevel> = Map.new(),
+    starts: Map<u64, u64> = Map.new(),
+}
+
+struct DocxReadStyle {
+    name: str = "",
+    base: str = "",
+    level: u64 = 0,
+    number: str = "",
+    depth: u64 = 0,
+}
+
+struct DocxReadContext {
+    styles: Map<str, DocxReadStyle> = Map.new(),
+    abstracts: Map<str, DocxReadNumber> = Map.new(),
+    numbers: Map<str, DocxReadNumber> = Map.new(),
+    links: Map<str, str> = Map.new(),
+    anchors: Map<str, str> = Map.new(),
+    image_targets: Map<str, str> = Map.new(),
+    extracted: Map<str, str> = Map.new(),
+}
+
+struct DocxReadBlock {
+    block: Block,
+    number: str = "",
+    depth: u64 = 0,
+    indent: u64 = 0,
+    compact: bool = false,
+    quote: bool = false,
+    figure: bool = false,
+    caption: bool = false,
+}
+
+@derive(Eq, Copy)
+struct DocxReadRun {
+    bold: bool = false,
+    italic: bool = false,
+    strike: bool = false,
+    code: bool = false,
+}
+
+fn docx_xml_name(name: str) -> str {
+    let colon = name.find(":") ?? name.len()
+    if colon < name.len() { name[colon + 1..name.len()].clone() } else { name.clone() }
+}
+
+fn docx_xml_children(text: str, parent: str, depth: u64, mut at: u64) -> Vec<HtmlNode> fails { UsageError } {
+    if depth > 64 { fail UsageError { message: "DOCX XML nesting exceeds 64 elements" } }
+    let nodes: Vec<HtmlNode> = []
+    while at < text.len() {
+        let next = text.find_from("<", at) ?? text.len()
+        if next > at {
+            nodes.push(HtmlNode { text: html_entities(text[at..next]) })
+            at = next
+            if at == text.len() { break }
+        }
+        if text[at..text.len()].starts_with("<![CDATA[") {
+            let start = at + 9
+            let end = text.find_from("]]>", start) ?? text.len()
+            if end == text.len() { fail UsageError { message: "unterminated CDATA in DOCX XML" } }
+            nodes.push(HtmlNode { text: text[start..end].clone() })
+            at = end + 3
+            continue
+        }
+        if text[at..text.len()].starts_with("<!DOCTYPE") {
+            fail UsageError { message: "DOCTYPE is unsupported in DOCX XML" }
+        }
+        let .Some(tag) = html_tag(text, at) else { fail UsageError { message: "invalid DOCX XML at byte $at" } }
+        at = tag.end
+        if tag.closing {
+            if tag.name == parent { return nodes }
+            fail UsageError { message: "mismatched DOCX XML closing tag '${tag.name}'" }
+        }
+        if tag.name.is_empty() { continue }
+        let closes = at >= 2 && text.byte(at - 2) == 47
+        let children = if closes { [] } else { docx_xml_children(text, tag.name, depth + 1, mut at)? }
+        nodes.push(HtmlNode { name: docx_xml_name(tag.name), attributes: tag.attributes.clone(), children })
+    }
+    if !parent.is_empty() { fail UsageError { message: "unclosed DOCX XML tag '$parent'" } }
+    nodes
+}
+
+fn docx_xml_root(text: str, name: str) -> Option<HtmlNode> fails { UsageError } {
+    let at: u64 = 0
+    let root = docx_xml_children(text, "", 0, mut at)?
+    for node in root { if node.name == name { return .Some(node.clone()) } }
+    .None
+}
+
+fn docx_read_attr(node: HtmlNode, name: str) -> str {
+    if node.attributes.lookup(name) is .Some(value) { return value }
+    for key in node.attributes.keys_view() {
+        if docx_xml_name(key) == name { return node.attributes.get(key) ?? "" }
+    }
+    ""
+}
+
+fn docx_xml_child(node: HtmlNode, name: str) -> Option<HtmlNode> {
+    for child in node.children { if child.name == name { return .Some(child.clone()) } }
+    .None
+}
+
+fn docx_child_value(node: HtmlNode, name: str) -> str {
+    if docx_xml_child(node, name) is .Some(child) { docx_read_attr(child, "val") } else { "" }
+}
+
+fn docx_on(node: HtmlNode, name: str) -> bool {
+    let .Some(child) = docx_xml_child(node, name) else { return false }
+    let value = docx_read_attr(child, "val")
+    value != "0" && value != "false" && value != "off"
+}
+
+fn docx_read_styles(root: HtmlNode, mut styles: Map<str, DocxReadStyle>) {
+    for node in root.children {
+        if node.name != "style" { continue }
+        let id = docx_read_attr(node, "styleid").lower()
+        let style = DocxReadStyle {
+            name: docx_child_value(node, "name").lower().replace(" ", ""),
+            base: docx_child_value(node, "basedon").lower(),
+        }
+        if docx_xml_child(node, "ppr") is .Some(properties) {
+            let level = std.num.parse_u64(docx_child_value(properties, "outlinelvl")) ?? 9
+            if level < 6 { style.level = level + 1 }
+            if docx_xml_child(properties, "numpr") is .Some(numbering) {
+                style.number = docx_child_value(numbering, "numid")
+                style.depth = std.num.parse_u64(docx_child_value(numbering, "ilvl")) ?? 0
+            }
+        }
+        styles.insert(move id, move style)
+    }
+}
+
+fn docx_read_level(level: HtmlNode) -> DocxReadLevel {
+    let format = docx_child_value(level, "numfmt")
+    let pattern = docx_child_value(level, "lvltext")
+    DocxReadLevel {
+        ordered: format != "" && format != "bullet" && format != "none",
+        start: std.num.parse_u64(docx_child_value(level, "start")) ?? 1,
+        delimiter: if pattern.ends_with(")") { "OneParen" } else { "Period" },
+    }
+}
+
+fn docx_read_numbers(root: HtmlNode, mut context: DocxReadContext) {
+    for node in root.children {
+        if node.name == "abstractnum" {
+            let id = docx_read_attr(node, "abstractnumid")
+            let abstract_number = DocxReadNumber {}
+            for level in node.children {
+                if level.name != "lvl" { continue }
+                let depth = std.num.parse_u64(docx_read_attr(level, "ilvl")) ?? 0
+                abstract_number.levels.insert(depth, docx_read_level(level))
+            }
+            context.abstracts.insert(move id, move abstract_number)
+        } else if node.name == "num" {
+            let id = docx_read_attr(node, "numid")
+            let number = DocxReadNumber { base: docx_child_value(node, "abstractnumid") }
+            for override in node.children {
+                if override.name != "lvloverride" { continue }
+                let depth = std.num.parse_u64(docx_read_attr(override, "ilvl")) ?? 0
+                if docx_xml_child(override, "lvl") is .Some(level) {
+                    number.levels.insert(depth, docx_read_level(level))
+                }
+                let start = docx_child_value(override, "startoverride")
+                if !start.is_empty() { number.starts.insert(depth, std.num.parse_u64(start) ?? 1) }
+            }
+            context.numbers.insert(move id, move number)
+        }
+    }
+}
+
+fn docx_number_level(context: DocxReadContext, id: str, depth: u64) -> DocxReadLevel {
+    let .Some(number) = context.numbers.get_view(id) else { return DocxReadLevel {} }
+    let level = number.levels.get(depth) ?? if context.abstracts.get_view(number.base) is .Some(base) {
+        base.levels.get(depth) ?? DocxReadLevel {}
+    } else { DocxReadLevel {} }
+    level.start = number.starts.get(depth) ?? level.start
+    move level
+}
+
+fn docx_run_child(node: HtmlNode, mut out: str) {
+    match node.name {
+        "t" => html_text_content(node, mut out),
+        "tab" => out.push("\t"),
+        "br" | "cr" => out.push("\n"),
+        "nobreakhyphen" => out.push("‑"),
+        "softhyphen" => out.push("­"),
+        "drawing" => docx_drawing_alt(node, mut out),
+        _ => (),
+    }
+}
+
+fn docx_raw_run(node: HtmlNode, mut out: str) {
+    for child in node.children { docx_run_child(child, mut out) }
+}
+
+fn docx_drawing_alt(node: HtmlNode, mut out: str) {
+    if node.name == "docpr" {
+        let text = docx_read_attr(node, "descr")
+        if text.is_empty() { out.push(docx_read_attr(node, "title")) }
+        else { out.push(text) }
+    }
+    for child in node.children { docx_drawing_alt(child, mut out) }
+}
+
+fn docx_run_markup(raw: str, style: DocxReadRun) -> str {
+    if raw.is_empty() { return "" }
+    if style.code { return html_code_span(HtmlNode { text: raw.clone() }) }
+    let parts: Vec<str> = []
+    for line in raw.split("\n") {
+        let text = html_literal(line)
+        let marked = if style.italic { html_marked(text, "*") } else { move text }
+        let bold = if style.bold { html_marked(marked, if style.italic { "__" } else { "**" }) } else { move marked }
+        parts.push(if style.strike { html_marked(bold, "~~") } else { move bold })
+    }
+    std.text.join(parts, "\\\n")
+}
+
+fn docx_inline_source(node: HtmlNode, context: DocxReadContext) -> str {
+    let out = ""
+    let pending = ""
+    let style = DocxReadRun {}
+    for child in node.children {
+        if child.name == "r" {
+            let properties = docx_xml_child(child, "rpr") ?? HtmlNode {}
+            let named = docx_child_value(properties, "rstyle").lower()
+            let base = context.styles.get_view(named)
+            let code = named == "verbatimchar" || named == "code" ||
+                (base is .Some(run_style) && (run_style.name == "verbatimchar" || run_style.name == "code"))
+            let current = DocxReadRun {
+                bold: docx_on(properties, "b"),
+                italic: docx_on(properties, "i"),
+                strike: docx_on(properties, "strike"),
+                code,
+            }
+            if current != style {
+                out.push(docx_run_markup(pending, style))
+                pending = ""
+                style = current
+            }
+            for part in child.children {
+                if (part.name == "drawing" || part.name == "pict") && !context.extracted.is_empty() {
+                    if docx_drawing_markup(part, context.extracted) is .Some(image) {
+                        out.push(docx_run_markup(pending, style))
+                        pending = ""
+                        out.push(image)
+                        continue
+                    }
+                }
+                docx_run_child(part, mut pending)
+            }
+        } else if child.name == "hyperlink" || child.name == "ins" || child.name == "sdtcontent" || child.name == "smarttag" {
+            out.push(docx_run_markup(pending, style))
+            pending = ""
+            let inner = docx_inline_source(child, context)
+            let url = if child.name == "hyperlink" {
+                let anchor = docx_read_attr(child, "anchor")
+                if anchor.is_empty() { context.links.get(docx_read_attr(child, "id")) ?? "" }
+                else { "#${context.anchors.get(anchor) ?? anchor.clone()}" }
+            } else { "" }
+            if url.is_empty() { out.push(inner) }
+            else {
+                let title = docx_read_attr(child, "tooltip")
+                out.push("[$inner]${html_link_destination(url, title)}")
+            }
+        }
+    }
+    out.push(docx_run_markup(pending, style))
+    out
+}
+
+fn docx_read_paragraph(node: HtmlNode, context: DocxReadContext) -> DocxReadBlock {
+    let properties = docx_xml_child(node, "ppr") ?? HtmlNode {}
+    let style_id = docx_child_value(properties, "pstyle").lower()
+    let style_name = style_id.replace(" ", "")
+    let outline = std.num.parse_u64(docx_child_value(properties, "outlinelvl")) ?? 9
+    let level: u64 = if outline < 6 { outline + 1 } else { 0 }
+    let named = style_id.clone()
+    let quote = style_name == "blocktext" || style_name == "quote" || style_name == "intensequote"
+    let code = style_name == "sourcecode" || style_name == "code"
+    let compact = style_name == "compact"
+    let figure = style_name == "captionedfigure"
+    let caption = style_name == "imagecaption"
+    let number = ""
+    let depth: u64 = 0
+    for _ in 0..16 {
+        if named.is_empty() { break }
+        let style = context.styles.get(named) ?? DocxReadStyle {}
+        let normalized = if style.name.is_empty() { named.clone() } else { style.name.clone() }
+        if level == 0 {
+            level = if style.level > 0 { style.level } else if normalized.starts_with("heading") {
+                std.num.parse_u64(normalized[7..normalized.len()]) ?? 0
+            } else { 0 }
+        }
+        quote = quote || normalized == "blocktext" || normalized == "quote" || normalized == "intensequote"
+        code = code || normalized == "sourcecode" || normalized == "code"
+        compact = compact || normalized == "compact"
+        figure = figure || normalized == "captionedfigure"
+        caption = caption || normalized == "imagecaption"
+        if number.is_empty() && !style.number.is_empty() { number = style.number.clone(); depth = style.depth }
+        named = style.base.clone()
+    }
+    if docx_xml_child(properties, "numpr") is .Some(numbering) {
+        let explicit = docx_child_value(numbering, "numid")
+        if !explicit.is_empty() { number = explicit.clone() }
+        depth = std.num.parse_u64(docx_child_value(numbering, "ilvl")) ?? depth
+    }
+    if number == "0" { number = "" }
+    let indent = if docx_xml_child(properties, "ind") is .Some(spacing) {
+        let left = docx_read_attr(spacing, "left")
+        std.num.parse_u64(left) ?? (std.num.parse_u64(docx_read_attr(spacing, "start")) ?? 0)
+    } else { 0 }
+    let block = if code {
+        let raw = ""
+        for child in node.children { if child.name == "r" { docx_raw_run(child, mut raw) } }
+        Block { kind: .Code, lines: raw.split("\n") }
+    } else {
+        let inline = docx_inline_source(node, context).trim()
+        if level > 0 && level <= 6 {
+            let identifier = ""
+            for child in node.children {
+                if child.name == "bookmarkstart" {
+                    let candidate = docx_read_attr(child, "name")
+                    if !candidate.is_empty() && !candidate.starts_with("_") { identifier = move candidate; break }
+                }
+            }
+            Block { kind: .Heading, lines: [inline], level, identifier }
+        } else if docx_xml_child(properties, "pbdr").is_some() && inline.is_empty() { Block { kind: .Rule } }
+        else { Block { kind: .Paragraph, lines: [inline], html_origin: true } }
+    }
+    DocxReadBlock { block, number, depth, indent, compact, quote, figure, caption }
+}
+
+fn docx_read_table(node: HtmlNode, context: DocxReadContext) -> Block {
+    let block = Block { kind: .Table, table_header: false }
+    for row in node.children {
+        if row.name != "tr" { continue }
+        let first = block.rows.is_empty()
+        if first {
+            let properties = docx_xml_child(row, "trpr") ?? HtmlNode {}
+            block.table_header = docx_on(properties, "tblheader")
+        }
+        let cells: Vec<str> = []
+        for cell in row.children {
+            if cell.name != "tc" { continue }
+            let paragraphs: Vec<str> = []
+            let alignment = Alignment.Default
+            for paragraph in cell.children {
+                if paragraph.name != "p" { continue }
+                if paragraphs.is_empty() {
+                    let properties = docx_xml_child(paragraph, "ppr") ?? HtmlNode {}
+                    alignment = match docx_child_value(properties, "jc") {
+                        "left" | "start" => Alignment.Left,
+                        "right" | "end" => Alignment.Right,
+                        "center" => Alignment.Center,
+                        _ => Alignment.Default,
+                    }
+                }
+                paragraphs.push(docx_inline_source(paragraph, context).trim())
+            }
+            let index = cells.len()
+            if index >= block.align.len() { block.align.push(alignment) }
+            else if block.align[index] == .Default { block.align[index] = alignment }
+            cells.push(std.text.join(paragraphs, " "))
+        }
+        if !cells.is_empty() { block.rows.push(move cells) }
+    }
+    if !block.table_header && !block.rows.is_empty() {
+        let rows: Vec<Vec<str>> = [[]]
+        for row in block.rows { rows.push(row.clone()) }
+        block.rows = move rows
+    }
+    block
+}
+
+fn docx_read_entries(node: HtmlNode, context: DocxReadContext, mut entries: Vec<DocxReadBlock>, mut metadata: Map<str, str>) {
+    for child in node.children {
+        if child.name == "p" {
+            let properties = docx_xml_child(child, "ppr") ?? HtmlNode {}
+            let id = docx_child_value(properties, "pstyle").lower()
+            let name = if context.styles.get_view(id) is .Some(style) { style.name.clone() } else { id.clone() }
+            if name == "title" || name == "subtitle" || name == "author" || name == "date" || name == "abstract" {
+                let value = docx_inline_source(child, context).trim()
+                if !value.is_empty() { metadata.insert(name.clone(), value.clone()) }
+                continue
+            }
+            let entry = docx_read_paragraph(child, context)
+            if entry.block.kind == .Heading {
+                entry.block.identifier = context.anchors.get(entry.block.identifier) ?? ""
+            }
+            if entry.block.kind != .Paragraph || !entry.number.is_empty() || !entry.block.lines[0].is_empty() {
+                entries.push(move entry)
+            }
+        } else if child.name == "tbl" {
+            let table = docx_read_table(child, context)
+            if !table.rows.is_empty() { entries.push(DocxReadBlock { block: table }) }
+        } else if child.name == "sdt" || child.name == "sdtcontent" || child.name == "ins" {
+            docx_read_entries(child, context, mut entries, mut metadata)
+        }
+    }
+}
+
+fn docx_group_list(entries: Vec<DocxReadBlock>, context: DocxReadContext, mut at: u64) -> Block {
+    let first = entries[at]
+    let depth = first.depth
+    let id = first.number
+    let level = docx_number_level(context, id, depth)
+    let list = Block {
+        kind: if level.ordered { BlockKind.OrderedList } else { BlockKind.BulletList },
+        level: level.start,
+        info: level.delimiter.clone(),
+    }
+    while at < entries.len() {
+        let entry = entries[at]
+        if entry.number != id || entry.depth != depth { break }
+        let item: Vec<Block> = []
+        if !entry.compact { list.loose = true }
+        if entry.block.kind != .Paragraph || !entry.block.lines[0].is_empty() { item.push(entry.block.clone()) }
+        at = at + 1
+        while at < entries.len() {
+            let next = entries[at]
+            if !next.number.is_empty() && next.depth > depth {
+                item.push(docx_group_list(entries, context, mut at))
+            } else if next.number.is_empty() && next.indent >= 720 * (std.num.min(depth, 8) + 1) {
+                list.loose = true
+                item.push(next.block.clone())
+                at = at + 1
+            } else { break }
+        }
+        list.items.push(move item)
+    }
+    list
+}
+
+fn docx_collect_anchors(node: HtmlNode, mut context: DocxReadContext, mut seen: Set<str>) {
+    for child in node.children {
+        if child.name == "p" {
+            let paragraph = docx_read_paragraph(child, context)
+            if paragraph.block.kind != .Heading { continue }
+            let base = heading_id(inline_text(paragraph.block.lines[0], false, 0))
+            let id = base.clone()
+            let suffix: u64 = 1
+            while seen.contains(id) {
+                id = "$base-$suffix"
+                suffix = suffix + 1
+            }
+            seen.insert(id.clone())
+            if !paragraph.block.identifier.is_empty() {
+                context.anchors.insert(paragraph.block.identifier.clone(), id)
+            }
+        } else if child.name == "sdt" || child.name == "sdtcontent" || child.name == "ins" {
+            docx_collect_anchors(child, mut context, mut seen)
+        }
+    }
+}
+
+fn docx_read_body(body: HtmlNode, mut context: DocxReadContext, mut metadata: Map<str, str>) -> Vec<Block> {
+    let seen: Set<str> = Set.new()
+    docx_collect_anchors(body, mut context, mut seen)
+    let entries: Vec<DocxReadBlock> = []
+    docx_read_entries(body, context, mut entries, mut metadata)
+    let blocks: Vec<Block> = []
+    let at: u64 = 0
+    while at < entries.len() {
+        if !entries[at].number.is_empty() { blocks.push(docx_group_list(entries, context, mut at)) }
+        else if entries[at].quote {
+            let quote = Block { kind: .Quote }
+            while at < entries.len() && entries[at].quote && entries[at].number.is_empty() {
+                quote.children.push(entries[at].block.clone())
+                at = at + 1
+            }
+            blocks.push(move quote)
+        } else if entries[at].figure && !context.extracted.is_empty() && at + 1 < entries.len() &&
+            entries[at + 1].caption && entries[at].block.kind == .Paragraph && entries[at].block.lines[0].starts_with("![") {
+            let image = entries[at].block.lines[0]
+            let target = link_target(image, 1)
+            if target is .Some(parsed) && parsed.end == image.len() {
+                blocks.push(Block { kind: .Figure, lines: [image.clone()], children: [entries[at + 1].block.clone()], loose: true })
+                at = at + 2
+            } else {
+                blocks.push(entries[at].block.clone())
+                at = at + 1
+            }
+        } else {
+            blocks.push(entries[at].block.clone())
+            at = at + 1
+        }
+    }
+    blocks
+}
+
+fn docx_part_directory(path: str) -> str {
+    let last: u64 = 0
+    for i in 0..path.len() {
+        if path.byte(i) == 47 { last = i + 1 }
+    }
+    path[0..last].clone()
+}
+
+fn docx_part_path(directory: str, target: str) -> str fails { UsageError } {
+    if target.is_empty() || target.contains(":") || target.contains("\\") {
+        fail UsageError { message: "invalid internal DOCX part path '$target'" }
+    }
+    let full = if target.starts_with("/") { target.clone() } else { "$directory$target" }
+    let segments: Vec<str> = []
+    for segment in full.split("/") {
+        if segment == "" || segment == "." { continue }
+        if segment == ".." {
+            if segments.is_empty() { fail UsageError { message: "DOCX part path escapes the package root" } }
+            let _ = segments.pop() ?? ""
+        } else { segments.push(segment.clone()) }
+    }
+    std.text.join(segments, "/")
+}
+
+fn docx_optional_xml(source: [u8], part: str, root: str) -> Option<HtmlNode> fails { UsageError } {
+    let .Some(bytes) = read_zip_member(source, part)? else { return .None }
+    let xml = try { std.text.from_utf8(bytes)? } catch {
+        _ => fail UsageError { message: "DOCX part '$part' is not UTF-8" },
+    }
+    docx_xml_root(xml, root)?
+}
+
+fn docx_core_properties(node: HtmlNode, mut metadata: Map<str, str>) {
+    for child in node.children {
+        let key = match child.name {
+            "title" | "subject" | "description" => child.name.clone(),
+            "creator" => "author",
+            "language" => "lang",
+            _ => "",
+        }
+        if key.is_empty() { continue }
+        let text = ""
+        html_text_content(child, mut text)
+        if !text.trim().is_empty() { metadata.insert(key.clone(), html_literal(text.trim())) }
+    }
+}
+
+struct DocxReadPackage {
+    body: HtmlNode,
+    context: DocxReadContext,
+    directory: str,
+    metadata: Map<str, str>,
+}
+
+fn load_docx(source: [u8]) -> DocxReadPackage fails { UsageError } {
+    let part = "word/document.xml"
+    let core_part = "docProps/core.xml"
+    if docx_optional_xml(source, "_rels/.rels", "relationships")? is .Some(root) {
+        for link in root.children {
+            if link.name != "relationship" || docx_read_attr(link, "targetmode").lower() == "external" { continue }
+            let kind = docx_read_attr(link, "type")
+            if kind.ends_with("/officeDocument") {
+                part = docx_part_path("", docx_read_attr(link, "target"))?
+            } else if kind.ends_with("/metadata/core-properties") {
+                core_part = docx_part_path("", docx_read_attr(link, "target"))?
+            }
+        }
+    }
+    let .Some(document) = docx_optional_xml(source, part, "document")? else {
+        fail UsageError { message: "DOCX main document part '$part' is missing or invalid" }
+    }
+    let .Some(body) = docx_xml_child(document, "body") else {
+        fail UsageError { message: "DOCX main document has no body" }
+    }
+    let directory = docx_part_directory(part)
+    let file = part[directory.len()..part.len()].clone()
+    let rels_part = "${directory}_rels/$file.rels"
+    let styles_part = "${directory}styles.xml"
+    let number_part = "${directory}numbering.xml"
+    let context = DocxReadContext {}
+    if docx_optional_xml(source, rels_part, "relationships")? is .Some(rels) {
+        for link in rels.children {
+            if link.name != "relationship" { continue }
+            let kind = docx_read_attr(link, "type")
+            let target = docx_read_attr(link, "target")
+            let external = docx_read_attr(link, "targetmode").lower() == "external"
+            if kind.ends_with("/hyperlink") {
+                context.links.insert(docx_read_attr(link, "id"), target.clone())
+            } else if !external && kind.ends_with("/image") {
+                context.image_targets.insert(docx_read_attr(link, "id"), target.clone())
+            } else if !external && kind.ends_with("/styles") {
+                styles_part = docx_part_path(directory, target)?
+            } else if !external && kind.ends_with("/numbering") {
+                number_part = docx_part_path(directory, target)?
+            }
+        }
+    }
+    if docx_optional_xml(source, styles_part, "styles")? is .Some(styles) {
+        docx_read_styles(styles, mut context.styles)
+    }
+    if docx_optional_xml(source, number_part, "numbering")? is .Some(numbering) {
+        docx_read_numbers(numbering, mut context)
+    }
+    let parsed: Map<str, str> = Map.new()
+    if docx_optional_xml(source, core_part, "coreproperties")? is .Some(core) {
+        docx_core_properties(core, mut parsed)
+    }
+    DocxReadPackage { body, context, directory, metadata: parsed }
+}
+
+fn convert_docx(mut package: DocxReadPackage, mut metadata: Map<str, str>) -> Vec<Block> {
+    let blocks = docx_read_body(package.body, mut package.context, mut package.metadata)
+    for key in package.metadata.keys_view() {
+        metadata.insert(key.clone(), package.metadata.get(key) ?? "")
+    }
+    blocks
+}
+
+fn read_docx(source: [u8], mut metadata: Map<str, str>) -> Vec<Block> fails { UsageError } {
+    let package = load_docx(source)?
+    convert_docx(mut package, mut metadata)
+}

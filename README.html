@@ -1,0 +1,71 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<title>Untitled</title>
+<style>
+pre.sourceCode{overflow:auto;padding:.8em;background:#f6f8fa;color:#24292f}
+.sourceCode .kw,.sourceCode .cf{color:#8250df;font-weight:600}
+.sourceCode .st,.sourceCode .vs{color:#0a3069}.sourceCode .dv,.sourceCode .fl{color:#0550ae}
+.sourceCode .co{color:#57606a;font-style:italic}.sourceCode .dt,.sourceCode .va{color:#953800}
+</style>
+</head>
+<body>
+<h1 id="blutdoc">blutdoc</h1>
+<p>An independent document converter written in
+<a href="https://blood-lang.org/">Blood</a>. The implementation uses the
+<a href="https://pandoc.org/MANUAL.html">Pandoc user guide</a> and the
+Pandoc executable as compatibility references. The converter itself runs
+without Pandoc or an external document engine.</p>
+<h2 id="build-and-run">Build and run</h2>
+<p>Tested with Blood 0.0.23. Run <code>just</code> to list recipes.</p>
+<div class="sourceCode" id="cb1"><pre class="sourceCode sh"><code class="sourceCode bash"><span id="cb1-1"><a href="#cb1-1" aria-hidden="true" tabindex="-1"></a><span class="ex">just</span> verify</span>
+<span id="cb1-2"><a href="#cb1-2" aria-hidden="true" tabindex="-1"></a><span class="ex">just</span> run <span class="at">-f</span> markdown <span class="at">-t</span> html <span class="at">-o</span> page.html notes.md</span>
+<span id="cb1-3"><a href="#cb1-3" aria-hidden="true" tabindex="-1"></a><span class="ex">just</span> run <span class="at">-s</span> <span class="at">-o</span> combined.html intro.md chapter.md</span>
+<span id="cb1-4"><a href="#cb1-4" aria-hidden="true" tabindex="-1"></a><span class="ex">just</span> run <span class="at">-o</span> notes.docx notes.md</span>
+<span id="cb1-5"><a href="#cb1-5" aria-hidden="true" tabindex="-1"></a><span class="ex">just</span> run <span class="at">-o</span> notes.epub notes.md</span>
+<span id="cb1-6"><a href="#cb1-6" aria-hidden="true" tabindex="-1"></a><span class="ex">just</span> run <span class="at">--citeproc</span> <span class="at">--bibliography</span> references.bib paper.md</span>
+<span id="cb1-7"><a href="#cb1-7" aria-hidden="true" tabindex="-1"></a><span class="ex">just</span> pdf README.md output/pdf/README.pdf</span></code></pre></div>
+<p>The CLI reads stdin when no files are supplied and writes stdout when
+no output path is supplied. Use <code>-</code> to name either stream
+explicitly. File extensions select the format when recognized. Markdown
+is the default input and HTML is the default output. Use
+<code>--wrap=none</code> for unwrapped output.</p>
+<h2 id="formats">Formats</h2>
+<p>Run <code>just run --list-input-formats</code> or <code>just run
+--list-output-formats</code> for the current list. Readers and writers
+cover Markdown, CommonMark, GFM, CommonMark X, HTML, DOCX, EPUB, ODT,
+Jupyter notebooks, Pandoc JSON, LaTeX, Org, reStructuredText, BibTeX,
+BibLaTeX, and CSL JSON. CSV, TSV, and RIS have readers. PDF, Typst, man,
+and RTF have writers.</p>
+<p>The Markdown parser handles nested lists and quotes, heading and code
+attributes, pipe tables and captions, figures, raw HTML, reference
+links, and footnotes in selected writers. HTML output supports numbered
+sections, a table of contents, local resource embedding, native MathML
+for common TeX expressions, and JSON and Bash syntax highlighting.
+Standalone HTML templates support variables, conditionals, and list
+loops.</p>
+<p>The citation processor renders author-date citations or supported
+in-text CSL layouts in HTML, plain text, and PDF. It reads BibTeX,
+BibLaTeX, RIS, and CSL JSON bibliographies and supports citation
+warnings and JSON warning logs.</p>
+<p>DOCX, EPUB, and ODT packages are read and written in Blood. Use
+<code>--extract-media=DIR</code> for DOCX, EPUB, and ODT to save
+embedded images and update their references. The native PDF writer
+paginates monospaced text with printable ASCII, Latin-1, and common
+Windows-1252 punctuation.</p>
+<h2 id="compatibility">Compatibility</h2>
+<p>Full Pandoc parity remains open. The
+<a href="parity-fixtures/COMPATIBILITY.md">compatibility audit</a>
+tracks CLI and format coverage, fixture results, and remaining work.
+Each format supports a subset of the specification. Standalone
+templates, typography, and binary document layout can differ from
+Pandoc.</p>
+<div class="sourceCode" id="cb2"><pre class="sourceCode sh"><code class="sourceCode bash"><span id="cb2-1"><a href="#cb2-1" aria-hidden="true" tabindex="-1"></a><span class="ex">just</span> parity</span>
+<span id="cb2-2"><a href="#cb2-2" aria-hidden="true" tabindex="-1"></a><span class="ex">just</span> parity-audit</span></code></pre></div>
+<p>These optional checks require an installed Pandoc. <code>just
+parity</code> compares unwrapped HTML for the README or a specified
+Markdown file. <code>just parity-audit</code> compares CLI listings,
+text and JSON fixtures, and document archive interoperability.</p>
+</body>
+</html>

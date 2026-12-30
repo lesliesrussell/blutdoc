@@ -1,0 +1,670 @@
+namespace blutdoc
+
+struct RstReader {
+    heading_styles: Vec<str> = [],
+    links: Map<str, str> = Map.new(),
+    substitutes: Map<str, str> = Map.new(),
+    definition_lines: Set<u64> = Set.new(),
+}
+
+fn rst_read_definition(line: str) -> Option<(str, str)> {
+    if !line.starts_with(".. _") { return .None }
+    let colon = line.find(":") ?? line.len()
+    if colon <= 4 || colon == line.len() { return .None }
+    let label = line[4..colon].trim()
+    let value = line[colon + 1..line.len()].trim()
+    .Some((label, value))
+}
+
+fn rst_lookup_link(state: RstReader, label: str) -> str {
+    state.links.get(label.trim().lower()) ?? ""
+}
+
+fn rst_read_role(source: str, start: u64, state: RstReader, depth: u64) -> Option<(str, u64)> {
+    let marker = source.find_from(":`", start + 1) ?? source.len()
+    if marker == source.len() || marker == start + 1 || marker - start > 24 { return .None }
+    let role = source[start + 1..marker]
+    let end = code_span_end(source, marker + 2, 1)
+    if end == source.len() { return .None }
+    let value = source[marker + 2..end].clone()
+    if value.is_empty() { return .None }
+    let rendered = match role {
+        "literal" | "code" => html_code_span(HtmlNode { text: value.clone() }),
+        "emphasis" => "*${rst_read_inline(value, state, depth + 1)}*",
+        "strong" => "**${rst_read_inline(value, state, depth + 1)}**",
+        "sub" | "subscript" => "~${html_literal(value)}~",
+        "sup" | "superscript" => "^${html_literal(value)}^",
+        "math" => "$$${value}$$",
+        _ => return .None,
+    }
+    .Some((rendered, end + 1))
+}
+
+fn rst_read_bare_link(source: str, start: u64) -> Option<(str, u64)> {
+    let text = source[start..source.len()]
+    let is_url = text.starts_with("http://") || text.starts_with("https://") || text.starts_with("ftp://")
+    let end = start
+    if is_url {
+        while end < source.len() {
+            let byte = source.byte(end)
+            if byte == 32 || byte == 9 || byte == 10 || byte == 60 || byte == 62 ||
+                byte == 34 || byte == 96 || byte == 41 || byte == 93 { break }
+            end = end + 1
+        }
+    } else {
+        while end < source.len() {
+            let byte = source.byte(end)
+            if !std.text.is_ascii_alpha(byte) && !std.text.is_ascii_digit(byte) &&
+                byte != 45 && byte != 46 && byte != 64 && byte != 95 && byte != 43 { break }
+            end = end + 1
+        }
+    }
+    while end > start {
+        let byte = source.byte(end - 1)
+        if byte != 46 && byte != 44 && byte != 58 && byte != 59 && byte != 33 && byte != 63 { break }
+        end = end - 1
+    }
+    if end <= start { return .None }
+    let value = source[start..end].clone()
+    let .Some((label, target, _, _)) = automatic_link("<$value>", 0) else { return .None }
+    .Some(("[${html_literal(label)}]${html_link_destination(target, "")}", end))
+}
+
+fn rst_read_inline(source: str, state: RstReader, depth: u64) -> str {
+    if depth >= 32 { return html_literal(source) }
+    let out = ""
+    let pending: u64 = 0
+    let i: u64 = 0
+    while i < source.len() {
+        let byte = source.byte(i)
+        let end = i
+        let replacement = ""
+        if byte == 92 && i + 1 < source.len() {
+            end = i + 2
+            while end < source.len() && !source.is_char_boundary(end) { end = end + 1 }
+            let escaped = source[i + 1..end]
+            if !escaped.trim().is_empty() { replacement = html_literal(escaped) }
+        } else if byte == 58 {
+            if rst_read_role(source, i, state, depth) is .Some((markup, after)) {
+                replacement = markup.clone()
+                end = after
+            }
+        } else if byte == 96 {
+            let count = fence_length(source[i..source.len()], 96)
+            let begin = i + count
+            let close = code_span_end(source, begin, count)
+            if close < source.len() && close > begin {
+                let value = source[begin..close]
+                if count == 2 {
+                    replacement = html_code_span(HtmlNode { text: value.clone() })
+                    end = close + count
+                } else if count == 1 {
+                    let after = close + 1
+                    if after < source.len() && source.byte(after) == 95 {
+                        let open = value.find(" <") ?? value.len()
+                        let label = if open < value.len() && value.ends_with(">") { value[0..open].trim() } else { value.clone() }
+                        let target = if open < value.len() && value.ends_with(">") {
+                            value[open + 2..value.len() - 1].trim()
+                        } else {
+                            rst_lookup_link(state, value)
+                        }
+                        if !target.is_empty() {
+                            replacement = "[${html_literal(label)}]${html_link_destination(target, "")}"
+                            end = after + fence_length(source[after..source.len()], 95)
+                        }
+                    }
+                    if end == i {
+                        replacement = "*${html_literal(value)}*"
+                        end = after
+                    }
+                }
+            }
+        } else if byte == 42 {
+            let count = fence_length(source[i..source.len()], 42)
+            if count <= 2 {
+                let start = i + count
+                let mark = source[i..start]
+                let close = source.find_from(mark, start) ?? source.len()
+                if close > start && close < source.len() && source.byte(start) != 32 && source.byte(close - 1) != 32 {
+                    let value = rst_read_inline(source[start..close].clone(), state, depth + 1)
+                    replacement = "$mark$value$mark"
+                    end = close + count
+                }
+            }
+        } else if byte == 124 {
+            let close = source.find_from("|", i + 1) ?? source.len()
+            if close < source.len() {
+                let key = source[i + 1..close]
+                let found = state.substitutes.get(key) ?? ""
+                if !found.is_empty() {
+                    replacement = move found
+                    end = close + 1
+                }
+            }
+        } else if (i == 0 || !rst_word_byte(source.byte(i - 1))) && rst_word_byte(byte) {
+            if rst_read_bare_link(source, i) is .Some((markup, after)) {
+                replacement = markup.clone()
+                end = after
+            } else {
+                let next = i + 1
+                while next < source.len() {
+                    let char = source.byte(next)
+                    if char == 95 || (!rst_word_byte(char) && char != 45 && char != 46) { break }
+                    next = next + 1
+                }
+                if next < source.len() && source.byte(next) == 95 {
+                    let label = source[i..next]
+                    let url = rst_lookup_link(state, label)
+                    if !url.is_empty() {
+                        replacement = "[${html_literal(label)}]${html_link_destination(url, "")}"
+                        end = next + 1
+                    }
+                }
+            }
+        }
+        if end != i {
+            out.push(html_literal(source[pending..i]))
+            out.push(replacement)
+            pending = end
+            i = end
+        } else {
+            i = i + 1
+            while i < source.len() && !source.is_char_boundary(i) { i = i + 1 }
+        }
+    }
+    out.push(html_literal(source[pending..source.len()]))
+    out
+}
+
+fn rst_adornment(line: str) -> bool {
+    if line.len() < 2 { return false }
+    let first = line.byte(0)
+    (first >= 33 && first <= 47 || first >= 58 && first <= 64 || first >= 91 && first <= 96 ||
+        first >= 123 && first <= 126) && fence_length(line, first) == line.len()
+}
+
+fn rst_read_heading(lines: Vec<str>, mut i: u64, mut state: RstReader) -> Option<Block> {
+    if i + 1 >= lines.len() || indentation(lines[i]) > 0 { return .None }
+    let title = lines[i].trim()
+    let style = lines[i + 1].trim()
+    let consumed: u64 = 2
+    let overline = rst_adornment(title)
+    if overline {
+        if i + 2 >= lines.len() || style.is_empty() || rst_adornment(style) ||
+            lines[i + 2].trim() != title { return .None }
+        let over = title
+        title = move style
+        style = move over
+        consumed = 3
+    }
+    if title.is_empty() || !rst_adornment(style) ||
+        std.text.str_width(style) < std.text.str_width(title) { return .None }
+    let marker = style[0..1]
+    let key = if overline { "$marker$marker" } else { marker.clone() }
+    let level: u64 = 0
+    for at in 0..state.heading_styles.len() {
+        if state.heading_styles[at] == key { level = at + 1; break }
+    }
+    if level == 0 {
+        state.heading_styles.push(key.clone())
+        level = state.heading_styles.len()
+    }
+    i = i + consumed
+    .Some(Block { kind: .Heading, lines: [rst_read_inline(title, state, 0)], level: std.num.min(level, 6) })
+}
+
+fn rst_read_indented(lines: Vec<str>, mut i: u64) -> Vec<str> {
+    let first = i
+    while first < lines.len() && lines[first].trim().is_empty() { first = first + 1 }
+    if first == lines.len() || indentation(lines[first]) == 0 { return [] }
+    let end = first + 1
+    let width = indentation(lines[first])
+    let last = first
+    while end < lines.len() {
+        if lines[end].trim().is_empty() { end = end + 1; continue }
+        let indent = indentation(lines[end])
+        if indent == 0 { break }
+        width = std.num.min(width, indent)
+        last = end
+        end = end + 1
+    }
+    let body: Vec<str> = []
+    for n in first..last + 1 {
+        let line = lines[n]
+        if line.trim().is_empty() { body.push("") }
+        else { body.push(line[line.floor_char_boundary(width)..line.len()].clone()) }
+    }
+    i = end
+    body
+}
+
+fn rst_directive(line: str) -> Option<(str, str)> {
+    if !line.starts_with(".. ") { return .None }
+    let split = line.find("::") ?? line.len()
+    if split <= 3 || split == line.len() { return .None }
+    .Some((line[3..split].trim(), line[split + 2..line.len()].trim()))
+}
+
+fn rst_marked_alt(line: str) -> Option<str> {
+    if !line.starts_with(":alt:") { return .None }
+    .Some(line[5..line.len()].trim())
+}
+
+fn rst_figure_block(name: str, url: str, body: Vec<str>, mut state: RstReader, depth: u64) -> Block {
+    let alt = ""
+    let start: u64 = 0
+    while start < body.len() && body[start].starts_with(":") {
+        if rst_marked_alt(body[start]) is .Some(label) { alt = label.clone() }
+        start = start + 1
+    }
+    let img = "![${html_literal(alt)}]${html_link_destination(url, "")}"
+    if name == "image" { return Block { kind: .Paragraph, lines: [img], html_origin: true } }
+    let tail = body.slice(start, body.len())
+    let children = rst_read_blocks(tail, mut state, depth + 1)
+    Block { kind: .Figure, lines: [img], children, html_origin: true }
+}
+
+fn rst_read_list_kind(line: str) -> Option<BlockKind> {
+    let marker = list_marker(line)
+    if marker == 0 || marker == line.len() { return .None }
+    let byte = line.byte(0)
+    .Some(if byte >= 48 && byte <= 57 { BlockKind.OrderedList } else { BlockKind.BulletList })
+}
+
+fn rst_read_list(lines: Vec<str>, mut i: u64, kind: BlockKind, mut state: RstReader, depth: u64) -> Block {
+    let block = Block { kind }
+    let marker = list_marker(lines[i])
+    let delimiter = lines[i].byte(marker - 1)
+    if kind == .OrderedList {
+        block.info = if delimiter == 41 { "OneParen" } else { "Period" }
+        block.level = std.num.parse_u64(lines[i][0..marker - 1]) ?? 1
+    }
+    while i < lines.len() && rst_read_list_kind(lines[i]) == .Some(kind) {
+        let line = lines[i]
+        let length = list_marker(line)
+        if line.byte(length - 1) != delimiter { break }
+        let first = line[length..line.len()].trim_start()
+        let continuation = line.len() - first.len()
+        let item: Vec<str> = [first]
+        i = i + 1
+        while i < lines.len() {
+            let next = lines[i]
+            if next.trim().is_empty() {
+                let after = i + 1
+                while after < lines.len() && lines[after].trim().is_empty() { after = after + 1 }
+                if after < lines.len() && indentation(lines[after]) >= continuation {
+                    item.push("")
+                    block.loose = true
+                    i = after
+                    continue
+                }
+                if after < lines.len() && rst_read_list_kind(lines[after]) == .Some(kind) {
+                    block.loose = true
+                    i = after
+                }
+                break
+            }
+            if indentation(next) < continuation { break }
+            item.push(next[next.floor_char_boundary(continuation)..next.len()].clone())
+            i = i + 1
+        }
+        block.items.push(rst_read_blocks(item, mut state, depth + 1))
+    }
+    block
+}
+
+fn rst_read_blocks(lines: Vec<str>, mut state: RstReader, depth: u64) -> Vec<Block> {
+    if depth >= 60 { return [] }
+    let blocks: Vec<Block> = []
+    let i: u64 = 0
+    let identifier = ""
+    while i < lines.len() {
+        let line = lines[i]
+        let trimmed = line.trim()
+        if trimmed.is_empty() || (depth == 0 && state.definition_lines.contains(i)) { i = i + 1; continue }
+        if indentation(line) > 0 {
+            let nested = rst_read_indented(lines, mut i)
+            blocks.push(Block { kind: .Quote, children: rst_read_blocks(nested, mut state, depth + 1) })
+            continue
+        }
+        if rst_read_definition(line) is .Some((label, value)) {
+            if value.is_empty() { identifier = label.clone() }
+            i = i + 1
+            continue
+        }
+        if rst_read_grid_table(lines, mut i, state) is .Some(table) {
+            blocks.push(table.clone())
+            continue
+        }
+        if rst_read_simple_table(lines, mut i, state) is .Some(table) {
+            blocks.push(table.clone())
+            continue
+        }
+        if rst_read_heading(lines, mut i, mut state) is .Some(parsed) {
+            let block = parsed.clone()
+            block.identifier = identifier.clone()
+            block.explicit_id = !identifier.is_empty()
+            identifier = ""
+            blocks.push(move block)
+            continue
+        }
+        if rst_adornment(trimmed) && trimmed.len() >= 4 {
+            blocks.push(Block { kind: .Rule })
+            i = i + 1
+            continue
+        }
+        if rst_read_list_kind(line) is .Some(kind) {
+            blocks.push(rst_read_list(lines, mut i, kind, mut state, depth))
+            continue
+        }
+        if rst_directive(line) is .Some((name, argument)) {
+            i = i + 1
+            let body = rst_read_indented(lines, mut i)
+            if name == "code" || name == "code-block" || name == "sourcecode" {
+                let start: u64 = 0
+                while start < body.len() && body[start].starts_with(":") { start = start + 1 }
+                if start > 0 {
+                    while start < body.len() && body[start].is_empty() { start = start + 1 }
+                }
+                blocks.push(Block { kind: .Code, lines: body.slice(start, body.len()), info: argument.clone() })
+            } else if name == "math" {
+                let equation = if body.is_empty() { argument.clone() } else {
+                    std.text.join(body, "\n")
+                }
+                if !equation.is_empty() { blocks.push(Block { kind: .Paragraph, lines: ["$$$$$equation$$$$"] }) }
+            } else if name == "table" {
+                let content = rst_read_blocks(body, mut state, depth + 1)
+                if content.len() == 1 && content[0].kind == .Table {
+                    content[0].caption = rst_read_inline(argument, state, 0)
+                }
+                for child in move content { blocks.push(move child) }
+            } else if name == "image" || name == "figure" {
+                blocks.push(rst_figure_block(name, argument, body, mut state, depth))
+            } else if name == "epigraph" || name == "pull-quote" {
+                blocks.push(Block { kind: .Quote, children: rst_read_blocks(body, mut state, depth + 1) })
+            } else if name == "container" || name == "class" || name == "admonition" ||
+                rst_is_admonition(name) {
+                let children = rst_read_blocks(body, mut state, depth + 1)
+                if name == "admonition" || (name != "container" && name != "class") {
+                    let prepended: Vec<Block> = []
+                    if name != "admonition" {
+                        let label = name[0..1].upper()
+                        let title = "$label${name[1..name.len()]}"
+                        prepended.push(rst_div(["title"], [], [Block {
+                            kind: .Paragraph, lines: [title],
+                        }]))
+                    }
+                    if !argument.is_empty() {
+                        prepended.push(Block { kind: .Paragraph, lines: [rst_read_inline(argument, state, 0)] })
+                    }
+                    for child in move children { prepended.push(move child) }
+                    children = move prepended
+                }
+                let classes: Vec<str> = []
+                if name != "class" { classes.push(name.clone()) }
+                if name == "class" || name == "container" {
+                    for class in argument.split(" ") {
+                        if !class.is_empty() { classes.push(class.clone()) }
+                    }
+                }
+                blocks.push(rst_div(classes, [], children))
+            } else if name == "meta" {
+                let attributes: Vec<Attribute> = []
+                for line in body {
+                    if !line.starts_with(":") { continue }
+                    let colon = line.find_from(":", 1) ?? line.len()
+                    if colon > 1 && colon < line.len() {
+                        let key = line[1..colon].trim()
+                        if attribute_name(key) {
+                            attributes.push(Attribute { key, value: line[colon + 1..line.len()].trim() })
+                        }
+                    }
+                }
+                blocks.push(rst_div(["meta"], attributes, []))
+            } else if name == "raw" && argument == "html" {
+                blocks.push(Block { kind: .RawHtml, lines: body.clone() })
+            }
+            continue
+        }
+        if line == ".." || line.starts_with(".. ") {
+            i = i + 1
+            let _ = rst_read_indented(lines, mut i)
+            continue
+        }
+        let paragraph: Vec<str> = []
+        while i < lines.len() {
+            let current = lines[i].trim()
+            if current.is_empty() || (i > 0 && !paragraph.is_empty() && (lines[i].starts_with(".. ") ||
+                rst_read_list_kind(lines[i]).is_some() || rst_adornment(current))) { break }
+            paragraph.push(current)
+            i = i + 1
+        }
+        if paragraph.is_empty() { i = i + 1; continue }
+        let last = paragraph.len() - 1
+        let literal_start = i
+        if paragraph[last].ends_with("::") {
+            let body = rst_read_indented(lines, mut i)
+            if i != literal_start {
+                let end = paragraph[last].len() - if paragraph[last].ends_with(" ::") || paragraph[last] == "::" { 2 } else { 1 }
+                paragraph[last] = paragraph[last][0..end].trim_end()
+                if paragraph.len() > 1 || !paragraph[0].is_empty() {
+                    blocks.push(Block { kind: .Paragraph, lines: [rst_read_inline(std.text.join(paragraph, "\n"), state, 0)] })
+                }
+                blocks.push(Block { kind: .Code, lines: body })
+                continue
+            }
+        }
+        blocks.push(Block { kind: .Paragraph, lines: [rst_read_inline(std.text.join(paragraph, "\n"), state, 0)] })
+    }
+    blocks
+}
+
+fn read_rst(source: str, mut _metadata: Map<str, str>) -> Vec<Block> {
+    let lines = source.replace("\r\n", "\n").replace("\r", "\n").lines()
+    let state = RstReader {}
+    let i: u64 = 0
+    while i < lines.len() {
+        let line = lines[i]
+        if rst_read_definition(line) is .Some((key, value)) {
+            if !value.is_empty() {
+                state.links.insert(key.lower(), value.clone())
+                state.definition_lines.insert(i)
+            }
+        }
+        if rst_directive(line) is .Some((name, argument)) {
+            if name.starts_with("|") && name.ends_with("| image") {
+                let label = name[1..name.len() - 7].clone()
+                let cursor = i + 1
+                let body = rst_read_indented(lines, mut cursor)
+                let alt = ""
+                for field in body {
+                    if rst_marked_alt(field) is .Some(value) { alt = value.clone() }
+                }
+                state.substitutes.insert(move label, "![${html_literal(alt)}]${html_link_destination(argument, "")}")
+            }
+        }
+        i = i + 1
+    }
+    rst_read_blocks(lines, mut state, 0)
+}
+
+fn rst_table_columns(border: str) -> Vec<u64> {
+    let columns: Vec<u64> = []
+    if !border.starts_with("=") || !border.ends_with("=") { return columns }
+    let i: u64 = 0
+    while i < border.len() {
+        if border.byte(i) != 61 { return [] }
+        columns.push(i)
+        i = i + fence_length(border[i..border.len()], 61)
+        if i < border.len() {
+            i = i + fence_length(border[i..border.len()], 32)
+        }
+    }
+    if columns.len() < 2 { [] } else { move columns }
+}
+
+fn rst_column_offset(line: str, column: u64) -> u64 {
+    let i: u64 = 0
+    let width: u64 = 0
+    while i < line.len() && width < column {
+        let end = i + 1
+        while end < line.len() && !line.is_char_boundary(end) { end = end + 1 }
+        width = width + std.text.str_width(line[i..end])
+        i = end
+    }
+    i
+}
+
+fn rst_table_row(line: str, columns: Vec<u64>, state: RstReader) -> Vec<str> {
+    let row: Vec<str> = []
+    let start: u64 = 0
+    for i in 0..columns.len() {
+        let end = if i + 1 < columns.len() { rst_column_offset(line, columns[i + 1]) } else { line.len() }
+        let input = line[start..end].trim()
+        row.push(if input == "\\" { "" } else { rst_read_inline(input, state, 0) })
+        start = end
+    }
+    row
+}
+
+fn rst_read_simple_table(lines: Vec<str>, mut i: u64, state: RstReader) -> Option<Block> {
+    let border = lines[i].trim_end()
+    let columns = rst_table_columns(border)
+    if columns.is_empty() { return .None }
+    let end = i + 1
+    while end < lines.len() && !lines[end].is_empty() && lines[end].trim_end() != border {
+        end = end + 1
+    }
+    if end >= lines.len() || lines[end].trim_end() != border || end == i + 1 { return .None }
+    let heading = false
+    let final = end
+    let next = end + 1
+    while next < lines.len() && !lines[next].trim().is_empty() && lines[next].trim_end() != border {
+        next = next + 1
+    }
+    if next < lines.len() && lines[next].trim_end() == border {
+        heading = true
+        final = next
+    }
+    let rows: Vec<Vec<str>> = []
+    if !heading { rows.push([]) }
+    for n in i + 1..final {
+        if n == end { continue }
+        let row = rst_table_row(lines[n], columns, state)
+        if heading && n < end && !rows.is_empty() {
+            for col in 0..row.len() {
+                if !row[col].is_empty() { rows[0][col].push(" ${row[col]}") }
+            }
+        } else { rows.push(move row) }
+    }
+    i = final + 1
+    .Some(Block { kind: .Table, rows, align: Vec.filled(columns.len(), Alignment.Default), table_header: heading })
+}
+
+fn rst_div(classes: Vec<str>, attributes: Vec<Attribute>, children: Vec<Block>) -> Block {
+    let block = Block { kind: .RawHtml, classes: classes.clone(), attributes: attributes.clone(),
+        children: children.clone(), lines: if children.is_empty() { ["", "</div>"] } else { ["</div>"] } }
+    let attrs = html_block_attributes(block, "")
+    block.info = "<div$attrs>"
+    block
+}
+
+fn read_rst_standalone(source: str, standalone: bool, mut metadata: Map<str, str>) -> Vec<Block> {
+    let blocks = read_rst(source, mut metadata)
+    if !standalone || blocks.is_empty() || blocks[0].kind != .Heading { return blocks }
+    let demote: u64 = 1
+    let head = blocks[0]
+    let level = head.level
+    for i in 1..blocks.len() {
+        if blocks[i].kind == .Heading && blocks[i].level <= level { return blocks }
+    }
+    metadata.insert("title", std.text.join(head.lines, " "))
+    if blocks.len() > 1 && blocks[1].kind == .Heading && blocks[1].level == level + 1 {
+        let single = true
+        for i in 2..blocks.len() {
+            if blocks[i].kind == .Heading && blocks[i].level <= level + 1 { single = false; break }
+        }
+        if single {
+            metadata.insert("subtitle", std.text.join(blocks[1].lines, " "))
+            demote = 2
+        }
+    }
+    let following = blocks.slice(demote, blocks.len())
+    shift_headings(mut following, 0 - demote.to_i64())
+    following
+}
+
+fn rst_is_admonition(name: str) -> bool {
+    match name {
+        "attention" | "caution" | "danger" | "error" | "hint" | "important" | "note" | "tip" | "warning" => true,
+        _ => false,
+    }
+}
+
+fn rst_grid_columns(line: str, marker: u8) -> Vec<u64> {
+    let columns: Vec<u64> = []
+    if !line.starts_with("+") || !line.ends_with("+") { return columns }
+    columns.push(0)
+    let i: u64 = 1
+    let previous: u64 = 0
+    while i < line.len() {
+        let byte = line.byte(i)
+        if byte == 43 {
+            if i <= previous + 1 { return [] }
+            columns.push(i)
+            previous = i
+        } else if byte != marker { return [] }
+        i = i + 1
+    }
+    columns
+}
+
+fn rst_read_grid_table(lines: Vec<str>, mut i: u64, state: RstReader) -> Option<Block> {
+    let border = lines[i].trim_end()
+    let columns = rst_grid_columns(border, 45)
+    if columns.len() < 2 { return .None }
+    let cursor = i + 1
+    let rows: Vec<Vec<str>> = []
+    let header = false
+    let complete = false
+    let cells: Vec<str> = Vec.filled(columns.len() - 1, "")
+    let have_row = false
+    while cursor < lines.len() {
+        let line = lines[cursor].trim_end()
+        if line.starts_with("|") && line.ends_with("|") {
+            for n in 0..cells.len() {
+                let start = rst_column_offset(line, columns[n])
+                let end = rst_column_offset(line, columns[n + 1])
+                if end >= line.len() || end <= start || line.byte(start) != 124 || line.byte(end) != 124 {
+                    return .None
+                }
+                let part = line[start + 1..end].trim()
+                if !part.is_empty() {
+                    if !cells[n].is_empty() { cells[n].push(" ") }
+                    cells[n].push(rst_read_inline(part, state, 0))
+                }
+            }
+            have_row = true
+            complete = false
+        } else if have_row && (line == border || rst_grid_columns(line, 61) == columns) {
+            if line != border {
+                if !rows.is_empty() || header { return .None }
+                header = true
+            }
+            rows.push(move cells)
+            cells = Vec.filled(columns.len() - 1, "")
+            have_row = false
+            complete = true
+        } else { break }
+        cursor = cursor + 1
+    }
+    if !complete || rows.is_empty() { return .None }
+    if !header {
+        let with_slot: Vec<Vec<str>> = [[]]
+        for row in move rows { with_slot.push(move row) }
+        rows = move with_slot
+    }
+    i = cursor
+    .Some(Block { kind: .Table, rows, table_header: header,
+        align: Vec.filled(columns.len() - 1, Alignment.Default) })
+}

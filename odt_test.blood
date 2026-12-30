@@ -1,0 +1,48 @@
+namespace blutdoc
+
+test "ODT writes text, styles, lists, metadata, and a package manifest" {
+    let source = "# Main title\n\nA *word*, **bold text**, `x`, and [a link](https://example.org?a=1&b=2).\n\n3. Ordered\n\n~~~\n  a\tb\n  z\n~~~\n"
+    let metadata: Map<str, str> = Map.new()
+    metadata.insert("title", "A & B")
+    let archive = write_odt(read_document(source, true), true, metadata)?
+    let mime = read_zip_text(archive, "mimetype")?
+    assert mime == "application/vnd.oasis.opendocument.text"
+    let xml = read_zip_text(archive, "content.xml")?
+    assert xml.contains("text:outline-level=\"1\"")
+    assert xml.contains("text:style-name=\"Emphasis\">word")
+    assert xml.contains("text:style-name=\"Strong_20_Emphasis\">bold text")
+    assert xml.contains("text:start-value=\"3\"")
+    assert xml.contains("https://example.org?a=1&amp;b=2")
+    assert xml.contains("<text:s text:c=\"2\"/>a<text:tab/>b<text:line-break/>")
+    assert (read_zip_text(archive, "meta.xml")?).contains("<dc:title>A &amp; B</dc:title>")
+    assert (read_zip_text(archive, "styles.xml")?).contains("<text:list-style style:name=\"List_20_1\">")
+    assert (read_zip_text(archive, "META-INF/manifest.xml")?).contains("manifest:full-path=\"content.xml\"")
+}
+
+test "ODT table headers, alignment, and nested lists are structural" {
+    let source = "| A | B |\n| :-- | --: |\n| **x** | y |\n\n- Outer\n  - Inner\n"
+    let bytes = write_odt(read_document(source, true), true, Map.new<str, str>())?
+    let xml = read_zip_text(bytes, "content.xml")?
+    assert xml.contains("<table:table-header-rows>")
+    assert xml.contains("<text:p text:style-name=\"CellRight\">y</text:p>")
+    assert xml.contains("<text:p>Outer</text:p><text:list")
+    assert xml.contains("<text:p>Inner</text:p></text:list-item>")
+}
+
+test "ODT local pictures are embedded and listed once in the manifest" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/assets")?
+        let bytes = std.enc.base64_decode_vec(std.bytes.of_str("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/a9kAAAAASUVORK5CYII="), .Standard)?
+        std.sys.Fs.write("/assets/picture.png", bytes)?
+        let source = "An image ![a cat](picture.png) and ![again](picture.png)."
+        let odt = write_odt_with_resources(read_document(source, true), true, Map.new<str, str>(), Options { resource_path: "/assets" })?
+        let manifest = read_zip_text(odt, "META-INF/manifest.xml")?
+        let xml = read_zip_text(odt, "content.xml")?
+        assert manifest.contains("manifest:full-path=\"Pictures/image-1.png\" manifest:media-type=\"image/png\"")
+        assert !manifest.contains("image-2.png")
+        assert xml.contains("draw:name=\"Image 2\"")
+        assert xml.contains("<svg:desc>a cat</svg:desc>")
+        let .Some(embedded) = read_zip_member(odt, "Pictures/image-1.png")? else { assert false; return }
+        assert embedded == bytes
+    }
+}

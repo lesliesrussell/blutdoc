@@ -1,0 +1,55 @@
+namespace blutdoc
+
+fn writer_name(format: Format) -> str {
+    match format {
+        .Markdown => "markdown",
+        .Plain => "plain",
+        .Html => "html",
+        .Pdf => "pdf",
+        .Latex => "latex",
+        .Json => "json",
+        .Csv => "csv",
+        .Tsv => "tsv",
+        .Epub => "epub",
+        .Rst => "rst",
+        .Org => "org",
+        .Docx => "docx",
+        .Typst => "typst",
+        .Man => "man",
+        .Rtf => "rtf",
+        .Bibtex => "bibtex",
+        .Biblatex => "biblatex",
+        .Ris => "ris",
+        .Odt => "odt",
+        .Ipynb => "ipynb",
+        .Csljson => "csljson",
+    }
+}
+
+fn run_document_filters(mut blocks: Vec<Block>, markdown: bool, mut metadata: Map<str, str>, options: Options, format: Format)
+    needs { std.sys.Process, std.sys.Stdio } fails { UsageError, std.sys.IoError } {
+    if options.filters.is_empty() { return }
+    let data = write_pandoc_json(blocks, markdown, metadata, options.metadata)
+    let name = if options.output_dialect.is_empty() { writer_name(format) } else { options.output_dialect.clone() }
+    for executable in options.filters {
+        let command = std.sys.command(executable)
+        command.args = [name.clone()]
+        command.timeout_ns = 60_000_000_000
+        let child = std.sys.spawn_stdin(command)?
+        try { child.write_all(data)? } catch {
+            e => {
+                std.sys.PipeChild.abort(move child)
+                fail e
+            },
+        }
+        let result = std.sys.PipeChild.close(move child)?
+        if !result.stderr.is_empty() { std.sys.Stdio.eprintln(result.stderr.trim_end()) }
+        if !(result.status is .Code { code: 0 }) {
+            fail UsageError { message: "document filter '$executable' failed: ${result.status}" }
+        }
+        data = result.stdout.clone()
+    }
+    let updated: Map<str, str> = Map.new()
+    blocks = read_pandoc_json(data, mut updated)?
+    metadata = move updated
+}

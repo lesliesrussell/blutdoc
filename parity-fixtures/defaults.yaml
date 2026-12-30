@@ -1,0 +1,8 @@
+from: markdown
+to: html
+standalone: true
+template: parity-fixtures/template.html
+metadata:
+  title: Defaults & text
+variables:
+  tagline: Example

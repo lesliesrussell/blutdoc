@@ -1,0 +1,377 @@
+namespace blutdoc
+
+fn notebook_field(value: std.json.Value, key: str) -> std.json.Value {
+    value.get(key) ?? std.json.Value.Null
+}
+
+fn notebook_string(value: std.json.Value, key: str) -> str {
+    notebook_field(value, key).as_str() ?? ""
+}
+
+fn notebook_text(value: std.json.Value, line_list: bool) -> str {
+    if value.is_str() { return value.as_str() ?? "" }
+    let text = ""
+    if value.is_array() {
+        for i in 0..value.len() {
+            if value.at_view(i) is .Some(line) {
+                text.push(line.as_str() ?? "")
+                if line_list { text.push("\n") }
+            }
+        }
+    }
+    text
+}
+
+fn notebook_valid_source(value: std.json.Value) -> bool {
+    if value.is_str() { return true }
+    if !value.is_array() { return false }
+    for i in 0..value.len() {
+        let .Some(part) = value.at_view(i) else { return false }
+        if !part.is_str() { return false }
+    }
+    true
+}
+
+fn notebook_join_lines(text: str) -> Vec<str> {
+    // split() preserves the empty final line that records a code cell's newline.
+    text.split("\n")
+}
+
+fn notebook_chomp(text: str) -> str {
+    let end = text.len()
+    while end > 0 && (text.byte(end - 1) == 10 || text.byte(end - 1) == 13) {
+        end = end - 1
+    }
+    text[0..end].clone()
+}
+
+fn notebook_code(source: str, language: str, html: bool) -> Block {
+    let text = if html { source.clone() } else { notebook_chomp(source) }
+    Block { kind: .Code, lines: notebook_join_lines(text), info: language.clone() }
+}
+
+fn notebook_raw(source: str) -> Block {
+    Block { kind: .RawHtml, lines: source.trim_end().split("\n") }
+}
+
+fn notebook_div(identifier: str, classes: Vec<str>, attributes: Vec<Attribute>, children: Vec<Block>) -> Block {
+    let block = Block { kind: .RawHtml, identifier: identifier.clone(), classes: classes.clone(),
+        attributes: attributes.clone(), children: children.clone() }
+    let id = if identifier.is_empty() { "" } else { " id=\"${html_escape(identifier)}\"" }
+    block.info = "<div$id${html_block_attributes(block, "")}>"
+    block.lines = if children.is_empty() { ["", "</div>"] } else { ["</div>"] }
+    block
+}
+
+fn notebook_attributes(value: std.json.Value, mut attributes: Vec<Attribute>) {
+    if value is .Object { keys, .. } {
+        let names: Vec<str> = []
+        for i in 0..keys.len() { names.push(keys[i].clone()) }
+        names.sort()
+        for key in names {
+            if !attribute_name(key) || key == "execution_count" { continue }
+            let item = notebook_field(value, key)
+            let text = item.as_str() ?? item.encode()
+            attributes.push(Attribute { key: key.clone(), value: text })
+        }
+    }
+}
+
+fn notebook_add_count(value: std.json.Value, mut attributes: Vec<Attribute>) {
+    if notebook_field(value, "execution_count").as_u64() is .Some(number) {
+        attributes.push(Attribute { key: "execution_count", value: "$number" })
+    }
+}
+
+fn notebook_add_mime(data: std.json.Value, mime: str, html: bool, mut children: Vec<Block>) -> bool {
+    let value = notebook_field(data, mime)
+    if value.is_null() { return false }
+    let source = notebook_text(value, false)
+    if mime == "text/html" { children.push(notebook_raw(source)) }
+    else if mime == "image/svg+xml" || mime == "image/png" || mime == "image/jpeg" || mime == "image/gif" {
+        let actual = if mime == "image/svg+xml" {
+            "data:image/svg+xml;base64,${std.enc.base64_str(source, .Standard)}"
+        } else { "data:$mime;base64,${source.replace("\n", "").replace("\r", "")}" }
+        children.push(Block { kind: .RawHtml, lines: ["<p><img alt=\"Notebook output\" src=\"${html_escape(actual)}\" /></p>"] })
+    } else { children.push(notebook_code(source, "", html)) }
+    true
+}
+
+fn notebook_output(value: std.json.Value, mode: str, html: bool) -> Block {
+    let kind = notebook_string(value, "output_type")
+    let classes: Vec<str> = ["output", kind.clone()]
+    let attributes: Vec<Attribute> = []
+    let children: Vec<Block> = []
+    match kind {
+        "stream" => {
+            let name = notebook_string(value, "name")
+            if attribute_name(name) { classes.push(move name) }
+            if mode != "none" { children.push(notebook_code(notebook_text(notebook_field(value, "text"), false), "", html)) }
+        },
+        "error" => {
+            attributes.push(Attribute { key: "ename", value: notebook_string(value, "ename") })
+            attributes.push(Attribute { key: "evalue", value: notebook_string(value, "evalue") })
+            if mode != "none" { children.push(notebook_code(notebook_text(notebook_field(value, "traceback"), true), "", html)) }
+        },
+        "display_data" | "execute_result" | "update_display_data" => {
+            notebook_add_count(value, mut attributes)
+            if mode != "none" {
+                let data = notebook_field(value, "data")
+                let preferences = if html {
+                    ["text/html", "image/svg+xml", "image/png", "image/jpeg", "image/gif", "text/plain"]
+                } else { ["text/plain", "text/markdown", "text/html", "image/png", "image/jpeg", "image/gif"] }
+                for mime in preferences {
+                    if notebook_add_mime(data, mime, html, mut children) && mode != "all" { break }
+                }
+            }
+        },
+        _ => (),
+    }
+    notebook_div("", classes, attributes, children)
+}
+
+fn notebook_language(metadata: std.json.Value) -> str {
+    let language = notebook_string(notebook_field(metadata, "language_info"), "name")
+    if !language.is_empty() { return language }
+    let kernel = notebook_string(notebook_field(metadata, "kernelspec"), "language")
+    if kernel.is_empty() { "python" } else { move kernel }
+}
+
+fn read_notebook_with_output(source: str, mut metadata: Map<str, str>, mode: str, html: bool) -> Vec<Block> fails { UsageError } {
+    let notebook = std.json.Value.parse(source) ?? .Null
+    let format = notebook_field(notebook, "nbformat").as_u64() ?? 0
+    if format != 4 { fail UsageError { message: "expected a Jupyter notebook with nbformat 4" } }
+    let cells = notebook_field(notebook, "cells")
+    if !cells.is_array() { fail UsageError { message: "Jupyter notebook cells must be an array" } }
+    let settings = notebook_field(notebook, "metadata")
+    if settings.is_object() { metadata.insert("jupyter", settings.encode()) }
+    let language = notebook_language(settings)
+    let blocks: Vec<Block> = []
+    for i in 0..cells.len() {
+        let cell = cells.at(i) ?? .Null
+        let kind = notebook_string(cell, "cell_type")
+        let identifier = notebook_string(cell, "id")
+        let attributes: Vec<Attribute> = []
+        let cell_metadata = notebook_field(cell, "metadata")
+        notebook_add_count(cell, mut attributes)
+        notebook_attributes(cell_metadata, mut attributes)
+        let source_value = notebook_field(cell, "source")
+        if !notebook_valid_source(source_value) {
+            fail UsageError { message: "Jupyter notebook cell ${i + 1} source must be a string or array" }
+        }
+        let text = notebook_text(source_value, false)
+        let children: Vec<Block> = []
+        match kind {
+            "markdown" => children = read_document(text, true),
+            "code" => {
+                children.push(notebook_code(text, language, html))
+                let outputs = notebook_field(cell, "outputs")
+                if outputs.is_array() {
+                    for j in 0..outputs.len() {
+                        if outputs.at_view(j) is .Some(output) {
+                            children.push(notebook_output(output, mode, html))
+                        }
+                    }
+                }
+            },
+            "raw" => {
+                let mime = notebook_string(cell_metadata, "raw_mimetype")
+                if mime == "text/html" || !html { children.push(notebook_raw(text)) }
+            },
+            _ => fail UsageError { message: "unsupported Jupyter notebook cell type '$kind'" },
+        }
+        let block = notebook_div(identifier, ["cell", kind.clone()], attributes, children)
+        // Keep the cell's notebook-specific record alongside the renderer-neutral projection.
+        block.caption = cell.encode()
+        blocks.push(move block)
+    }
+    blocks
+}
+
+fn read_notebook(source: str, mut metadata: Map<str, str>) -> Vec<Block> fails { UsageError } {
+    read_notebook_with_output(source, mut metadata, "best", true)?
+}
+
+fn notebook_source_json(text: str, mut output: std.bytes.Bytes) {
+    output.push_str("[")
+    let cursor: u64 = 0
+    while cursor < text.len() {
+        if cursor > 0 { output.push_str(",") }
+        let newline = text.find_from("\n", cursor) ?? text.len()
+        let end = std.num.min(newline + 1, text.len())
+        std.json.push_str(mut output, text[cursor..end])
+        cursor = end
+    }
+    output.push_str("]")
+}
+
+fn notebook_property(value: std.json.Value, name: str, mut output: std.bytes.Bytes) {
+    let entry = notebook_field(value, name)
+    if entry.is_null() { return }
+    output.push_str(",")
+    std.json.push_str(mut output, name)
+    output.push_str(":")
+    output.push_str(entry.encode())
+}
+
+fn notebook_id(identifier: str, mut sequence: u64, mut used: Set<str>) -> str {
+    if !identifier.is_empty() {
+        let _ = used.insert(identifier.clone())
+        return identifier.clone()
+    }
+    let id = "cell-$sequence"
+    while used.contains(id) {
+        sequence = sequence + 1
+        id = "cell-$sequence"
+    }
+    sequence = sequence + 1
+    let _ = used.insert(id.clone())
+    id
+}
+
+fn notebook_output_json(item: std.json.Value, mode: str, mut output: std.bytes.Bytes) {
+    let kind = notebook_string(item, "output_type")
+    if kind != "stream" && kind != "error" && kind != "execute_result" &&
+        kind != "display_data" && kind != "update_display_data" {
+        output.push_str(item.encode())
+        return
+    }
+    output.push_str("{\"output_type\":")
+    std.json.push_str(mut output, kind)
+    if kind == "stream" {
+        notebook_property(item, "name", mut output)
+        output.push_str(",\"text\":")
+        notebook_source_json(notebook_text(notebook_field(item, "text"), false), mut output)
+    } else if kind == "error" {
+        notebook_property(item, "ename", mut output)
+        notebook_property(item, "evalue", mut output)
+        output.push_str(",\"traceback\":")
+        let trace = notebook_field(item, "traceback")
+        let text = ""
+        for i in 0..trace.len() {
+            if trace.at_view(i) is .Some(part) {
+                let line = part.as_str() ?? ""
+                text.push(line)
+                if !line.ends_with("\n") { text.push("\n") }
+            }
+        }
+        notebook_source_json(text, mut output)
+    } else {
+        if kind == "execute_result" {
+            output.push_str(",\"execution_count\":")
+            output.push_str(notebook_field(item, "execution_count").encode())
+        }
+        let metadata = notebook_field(item, "metadata")
+        output.push_str(",\"metadata\":")
+        output.push_str(if metadata.is_object() { metadata.encode() } else { "{}" })
+        output.push_str(",\"data\":{")
+        let data = notebook_field(item, "data")
+        if mode != "none" && data is .Object { keys, .. } {
+            for i in 0..keys.len() {
+                let key = keys[i]
+                let payload = notebook_field(data, key)
+                if i > 0 { output.push_str(",") }
+                std.json.push_str(mut output, key)
+                output.push_str(":")
+                if (payload.is_str() || payload.is_array()) &&
+                    (key.starts_with("text/") || key.starts_with("image/")) {
+                    notebook_source_json(notebook_text(payload, false), mut output)
+                } else { output.push_str(payload.encode()) }
+            }
+        }
+        output.push_str("}")
+    }
+    output.push_str("}")
+}
+
+fn notebook_outputs_json(items: std.json.Value, mode: str, mut output: std.bytes.Bytes) {
+    output.push_str("[")
+    let first = true
+    if items.is_array() {
+        for i in 0..items.len() {
+            let .Some(item) = items.at_view(i) else { continue }
+            let kind = notebook_string(item, "output_type")
+            if mode == "none" && kind != "execute_result" && kind != "display_data" && kind != "update_display_data" {
+                continue
+            }
+            if !first { output.push_str(",") }
+            first = false
+            notebook_output_json(item, mode, mut output)
+        }
+    }
+    output.push_str("]")
+}
+
+fn notebook_emit_cell(kind: str, source: str, identifier: str, original: std.json.Value, mode: str, mut output: std.bytes.Bytes) {
+    output.push_str("{\"cell_type\":")
+    std.json.push_str(mut output, kind)
+    output.push_str(",\"id\":")
+    std.json.push_str(mut output, identifier)
+    output.push_str(",\"metadata\":")
+    let settings = notebook_field(original, "metadata")
+    output.push_str(if settings.is_object() { settings.encode() } else { "{}" })
+    if kind == "code" {
+        output.push_str(",\"execution_count\":")
+        output.push_str(notebook_field(original, "execution_count").encode())
+        output.push_str(",\"outputs\":")
+        notebook_outputs_json(notebook_field(original, "outputs"), mode, mut output)
+    }
+    if kind == "markdown" || kind == "raw" { notebook_property(original, "attachments", mut output) }
+    output.push_str(",\"source\":")
+    notebook_source_json(source, mut output)
+    output.push_str("}")
+}
+
+fn notebook_emit_markdown(blocks: Vec<Block>, markdown: bool, mut sequence: u64, mut used: Set<str>, mut first: bool, mut output: std.bytes.Bytes) {
+    if blocks.is_empty() { return }
+    let source = write_dialect(blocks, "commonmark", markdown, mut NoteState {}).trim_end()
+    if !first { output.push_str(",") }
+    first = false
+    notebook_emit_cell("markdown", source, notebook_id("", mut sequence, mut used), .Null, "best", mut output)
+}
+
+fn write_notebook_with_output(blocks: Vec<Block>, markdown: bool, metadata: Map<str, str>, mode: str) -> str {
+    let output = std.bytes.Bytes.new()
+    output.push_str("{\"nbformat\":4,\"nbformat_minor\":5,\"metadata\":")
+    let settings = std.json.Value.parse(metadata.get("jupyter") ?? "") ?? .Null
+    output.push_str(if settings.is_object() { settings.encode() } else { "{}" })
+    output.push_str(",\"cells\":[")
+    let used: Set<str> = Set.new()
+    let first = true
+    let sequence: u64 = 1
+    let pending: Vec<Block> = []
+    for block in blocks {
+        if block.classes.len() > 1 && block.classes[0] == "cell" && !block.identifier.is_empty() {
+            let _ = used.insert(block.identifier.clone())
+        }
+    }
+    for block in blocks {
+        if block.kind != .RawHtml || block.classes.len() < 2 || block.classes[0] != "cell" {
+            pending.push(block.clone())
+            continue
+        }
+        notebook_emit_markdown(pending, markdown, mut sequence, mut used, mut first, mut output)
+        pending.clear()
+        let original = std.json.Value.parse(block.caption) ?? .Null
+        let kind = block.classes[1]
+        let source = if kind == "code" && !block.children.is_empty() && block.children[0].kind == .Code {
+            let projected = std.text.join(block.children[0].lines, "\n")
+            let original_source = notebook_text(notebook_field(original, "source"), false)
+            if notebook_chomp(projected) == notebook_chomp(original_source) { move original_source }
+            else { move projected }
+        } else if kind == "raw" || notebook_field(original, "attachments").is_object() {
+            notebook_text(notebook_field(original, "source"), false)
+        } else { write_dialect(block.children, "commonmark", markdown, mut NoteState {}).trim_end() }
+        if !first { output.push_str(",") }
+        first = false
+        notebook_emit_cell(kind, source, notebook_id(block.identifier, mut sequence, mut used), original, mode, mut output)
+    }
+    notebook_emit_markdown(pending, markdown, mut sequence, mut used, mut first, mut output)
+    output.push_str("]}\n")
+    output.to_str() ?? ""
+}
+
+
+fn write_notebook(blocks: Vec<Block>, markdown: bool, metadata: Map<str, str>) -> str {
+    write_notebook_with_output(blocks, markdown, metadata, "best")
+}

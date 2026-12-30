@@ -1,0 +1,225 @@
+namespace blutdoc
+
+struct ReferenceDefinition {
+    label: str,
+    target: str,
+}
+
+fn reference_key(label: str) -> str {
+    let key = ""
+    let space = false
+    for scalar in label.lower().chars() {
+        if scalar == 32 || scalar == 9 || scalar == 10 || scalar == 13 {
+            space = !key.is_empty()
+        } else {
+            if space { key.push(" ") }
+            space = false
+            std.text.push_char(mut key, scalar)
+        }
+    }
+    key
+}
+
+fn reference_definition(line: str) -> Option<ReferenceDefinition> {
+    if indentation(line) > 3 { return .None }
+    let text = line.trim()
+    if !text.starts_with("[") || text.starts_with("[^") { return .None }
+    let end = text.find("]:") ?? text.len()
+    if end <= 1 || end == text.len() { return .None }
+    let target = text[end + 2..text.len()].trim()
+    if target.is_empty() { return .None }
+    let label = reference_key(text[1..end])
+    if label.is_empty() || link_target("[]($target)", 0).is_none() { return .None }
+    .Some(ReferenceDefinition { label, target })
+}
+
+fn reference_label_end(line: str, start: u64) -> u64 {
+    let i = start
+    while i < line.len() {
+        if line.byte(i) == 93 { return i }
+        if line.byte(i) == 92 && i + 1 < line.len() { i = i + 1 }
+        i = i + 1
+    }
+    line.len()
+}
+
+fn resolve_reference_line(line: str, references: Map<str, str>) -> str {
+    let result = ""
+    let i: u64 = 0
+    let start: u64 = 0
+    while i < line.len() {
+        let byte = line.byte(i)
+        if byte == 92 && i + 1 < line.len() {
+            i = i + 2
+            continue
+        }
+        if byte == 96 {
+            let count = fence_length(line[i..line.len()], 96)
+            let closing = code_span_end(line, i + count, count)
+            i = if closing < line.len() { closing + count } else { i + count }
+            continue
+        }
+        if byte != 91 {
+            i = i + 1
+            continue
+        }
+        let end = reference_label_end(line, i + 1)
+        if end >= line.len() { break }
+        let following = end + 1
+        if following < line.len() && line.byte(following) == 40 {
+            if link_target(line, i) is .Some(link) {
+                i = link.end
+                continue
+            }
+        }
+        let label = line[i + 1..end].clone()
+        let key = reference_key(label)
+        let consumed = following
+        if following < line.len() && line.byte(following) == 91 {
+            let label_end = reference_label_end(line, following + 1)
+            if label_end < line.len() {
+                if label_end > following + 1 { key = reference_key(line[following + 1..label_end]) }
+                consumed = label_end + 1
+            }
+        }
+        if references.get_view(key) is .Some(target) {
+            result.push(line[start..following])
+            result.push("($target)")
+            start = consumed
+        }
+        i = consumed
+    }
+    result.push(line[start..line.len()])
+    result
+}
+
+fn reference_fence(line: str, mut marker: u8, mut length: u64) -> bool {
+    let text = line.trim()
+    if text.is_empty() { return length > 0 }
+    if length > 0 {
+        let count = fence_length(text, marker)
+        if count >= length && count == text.len() { length = 0 }
+        return true
+    }
+    marker = text.byte(0)
+    if marker == 96 || marker == 126 { length = fence_length(text, marker) }
+    if length < 3 { length = 0 }
+    length > 0
+}
+
+fn resolve_references(source: str) -> str {
+    if !source.contains("]:") { return source.clone() }
+    let lines = source.lines()
+    let references: Map<str, str> = Map.new()
+    let excluded: Set<u64> = Set.new()
+    let marker: u8 = 0
+    let length: u64 = 0
+    for i in 0..lines.len() {
+        let line = lines[i]
+        if reference_fence(line, mut marker, mut length) { continue }
+        if reference_definition(line) is .Some(def) {
+            let _ = excluded.insert(i)
+            if !references.contains(def.label) { references.insert(def.label.clone(), def.target.clone()) }
+        }
+    }
+    if references.len() == 0 { return source.clone() }
+    let output = ""
+    marker = 0
+    length = 0
+    for i in 0..lines.len() {
+        if excluded.contains(i) { continue }
+        let line = lines[i]
+        if reference_fence(line, mut marker, mut length) || !line.contains("[") {
+            output.push(line)
+        } else {
+            output.push(resolve_reference_line(line, references))
+        }
+        output.push("\n")
+    }
+    output
+}
+
+struct ReferenceOutputEntry {
+    name: str,
+    target: LinkTarget,
+}
+
+struct ReferenceOutput {
+    enabled: bool = false,
+    location: str = "document",
+    entries: Vec<ReferenceOutputEntry> = [],
+    pending: Vec<u64> = [],
+    queued: Set<u64> = Set.new(),
+    names: Set<str> = Set.new(),
+    next_number: u64 = 1,
+}
+
+fn output_reference(target: LinkTarget, mut refs: ReferenceOutput) -> str {
+    let found = refs.entries.len()
+    for i in 0..refs.entries.len() {
+        let stored = refs.entries[i].target
+        if stored.url == target.url && stored.title == target.title {
+            found = i
+            break
+        }
+    }
+    if found == refs.entries.len() {
+        let label = inline_text(target.label, false, 0).trim()
+        if label.is_empty() || refs.names.contains(reference_key(label)) ||
+            label.contains("[") || label.contains("]") || label.contains("\n") {
+            while refs.names.contains("${refs.next_number}") { refs.next_number = refs.next_number + 1 }
+            label = "${refs.next_number}"
+            refs.next_number = refs.next_number + 1
+        }
+        let _ = refs.names.insert(reference_key(label))
+        refs.entries.push(ReferenceOutputEntry { name: label, target: target.clone() })
+    }
+    if refs.queued.insert(found) { refs.pending.push(found) }
+    refs.entries[found].name.clone()
+}
+
+fn markdown_writer_text(text: str, mut notes: NoteState) -> str {
+    let numbered = markdown_note_references(text, mut notes)
+    if !notes.references.enabled || !numbered.contains("](") { return move numbered }
+    let output = ""
+    let i: u64 = 0
+    let start: u64 = 0
+    while i < numbered.len() {
+        let byte = numbered.byte(i)
+        if byte == 92 && i + 1 < numbered.len() {
+            i = i + 2
+        } else if byte == 96 {
+            let count = fence_length(numbered[i..numbered.len()], 96)
+            let close = code_span_end(numbered, i + count, count)
+            i = if close == numbered.len() { i + count } else { close + count }
+        } else if byte == 91 {
+            if link_target(numbered, i) is .Some(target) {
+                let key = output_reference(target, mut notes.references)
+                let label = target.label
+                output.push(numbered[start..i])
+                if label == key { output.push("[$label]") }
+                else { output.push("[$label][$key]") }
+                i = target.end
+                start = i
+            } else { i = i + 1 }
+        } else { i = i + 1 }
+    }
+    output.push(numbered[start..numbered.len()])
+    output
+}
+
+fn flush_markdown_references(mut refs: ReferenceOutput, mut out: str) {
+    if refs.pending.is_empty() { return }
+    if !out.is_empty() { out.push("\n") }
+    for i in refs.pending {
+        let entry = refs.entries[i]
+        let name = entry.name
+        let url = entry.target.url
+        let path = if url.contains(" ") || url.contains("(") || url.contains(")") { "<$url>" } else { url.clone() }
+        let title = entry.target.title.replace("\"", "\\\"")
+        let suffix = if title.is_empty() { "" } else { " \"$title\"" }
+        out.push("  [$name]: $path$suffix\n")
+    }
+    refs.pending.clear()
+    refs.queued.clear()
+}

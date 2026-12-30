@@ -1,0 +1,322 @@
+namespace blutdoc
+
+fn format_named(name: str) -> Format fails { UsageError } {
+    match name {
+        "markdown" => .Markdown,
+        "plain" => .Plain,
+        "html" | "html5" => .Html,
+        "pdf" => .Pdf,
+        "latex" => .Latex,
+        "rst" => .Rst,
+        "typst" => .Typst,
+        "man" => .Man,
+        "rtf" => .Rtf,
+        "bibtex" => .Bibtex,
+        "biblatex" => .Biblatex,
+        "ris" => .Ris,
+        "odt" => .Odt,
+        "ipynb" => .Ipynb,
+        "csljson" => .Csljson,
+        "org" => .Org,
+        "json" => .Json,
+        "docx" => .Docx,
+        "epub" | "epub3" => .Epub,
+        "csv" => .Csv,
+        "tsv" => .Tsv,
+        _ => fail UsageError { message: "unknown format '$name'" },
+    }
+}
+
+fn infer_format(path: str, fallback: Format) -> Format {
+    let path = path.lower()
+    if path.ends_with(".md") || path.ends_with(".markdown") { return .Markdown }
+    if path.ends_with(".txt") { return .Plain }
+    if path.ends_with(".html") || path.ends_with(".htm") { return .Html }
+    if path.ends_with(".ipynb") { return .Ipynb }
+    if path.ends_with(".odt") { return .Odt }
+    if path.ends_with(".ris") { return .Ris }
+    if path.ends_with(".biblatex") { return .Biblatex }
+    if path.ends_with(".bib") || path.ends_with(".bibtex") { return .Bibtex }
+    if path.ends_with(".csljson") { return .Csljson }
+    if path.ends_with(".rtf") { return .Rtf }
+    if path.ends_with(".man") { return .Man }
+    if path.ends_with(".docx") { return .Docx }
+    if path.ends_with(".typ") { return .Typst }
+    if path.ends_with(".rst") { return .Rst }
+    if path.ends_with(".org") { return .Org }
+    if path.ends_with(".epub") { return .Epub }
+    if path.ends_with(".json") { return .Json }
+    if path.ends_with(".csv") { return .Csv }
+    if path.ends_with(".tsv") { return .Tsv }
+    if path.ends_with(".tex") || path.ends_with(".latex") { return .Latex }
+    if path.ends_with(".pdf") { return .Pdf }
+    fallback
+}
+
+fn read_input(source: str, format: Format, output_format: Format, options: Options, mut notes: NoteState, mut metadata: Map<str, str>) -> Vec<Block> fails { UsageError } {
+    if format == .Json { return read_pandoc_json(source, mut metadata)? }
+    if format == .Ipynb {
+        return read_notebook_with_output(source, mut metadata, options.ipynb_output, output_format == .Html || output_format == .Epub)?
+    }
+    if format == .Org { return read_org(source, mut metadata) }
+    if format == .Latex { return read_latex(source, mut metadata) }
+    if format == .Rst { return read_rst_standalone(source, options.standalone, mut metadata) }
+    let normalized = source.replace("\r\n", "\n").replace("\r", "\n")
+    let content = if format == .Markdown && options.dialect != "commonmark" { front_matter(normalized, mut metadata) } else { move normalized }
+    if format == .Csv || format == .Tsv { return read_delimited(content, if format == .Csv { 44 } else { 9 }, format == .Csv)? }
+    let content = if format == .Markdown && options.dialect != "commonmark" && (output_format == .Html || output_format == .Plain || output_format == .Epub || output_format == .Rst || output_format == .Org || output_format == .Typst || output_format == .Markdown || output_format == .Pdf || output_format == .Man || output_format == .Rtf) { extract_notes(content, mut notes) } else { move content }
+    let text = if options.strip_comments {
+        if format == .Markdown { strip_markdown_comments(content) } else { strip_html_comments(content) }
+    } else { move content }
+    let expanded = if options.preserve_tabs || format == .Plain { move text } else { expand_tabs(text, options.tab_stop) }
+    if format == .Html { read_html_document(expanded, mut metadata) }
+    else if !options.dialect.is_empty() { read_dialect(expanded, options.dialect) }
+    else { read_document(expanded, format == .Markdown) }
+}
+
+fn convert(options: Options) needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { UsageError, WarningsFound, std.sys.IoError, std.Malformed } {
+    if options.dump_args {
+        let args = "${options.output}\n"
+        for file in options.inputs { args.push("$file\n") }
+        std.sys.Stdio.write_out(args)?
+        return
+    }
+    let input_format = options.input_format ?? if options.inputs.is_empty() {
+        Format.Markdown
+    } else {
+        infer_format(options.inputs[0], .Markdown)
+    }
+    let format = options.output_format ?? infer_format(options.output, .Html)
+    if input_format == .Pdf || input_format == .Typst || input_format == .Man || input_format == .Rtf {
+        fail UsageError { message: "input format is unsupported" }
+    }
+    if format == .Csv || format == .Tsv || format == .Ris { fail UsageError { message: "CSV, TSV, and RIS are input formats" } }
+    if !options.template.is_empty() && format != .Html {
+        fail UsageError { message: "--template currently requires HTML output" }
+    }
+    let metadata: Map<str, str> = Map.new()
+    for path in options.metadata_files { read_metadata(std.sys.Fs.read_text(path)?, mut metadata) }
+    let blocks: Vec<Block> = []
+    let refs = ReferenceOutput { enabled: options.reference_links, location: options.reference_location.clone() }
+    let notes = NoteState { references: refs, syntax_highlight: options.syntax_highlight, smart: input_format == .Markdown && options.smart, mathml: options.mathml, raw_html: input_format == .Markdown, wrap: options.wrap, columns: options.columns, section_divs: options.section_divs, figure_above: options.figure_above, setext_headings: options.setext_headings, image_extension: options.image_extension.clone() }
+    if input_format == .Bibtex || input_format == .Biblatex || input_format == .Csljson || input_format == .Ris {
+        let paths: Vec<str> = if options.inputs.is_empty() { ["-"] } else { options.inputs.clone() }
+        for path in paths {
+            let source = read_source(path)?
+            let entries = match input_format {
+                .Bibtex => read_bibtex(source),
+                .Biblatex => read_biblatex(source),
+                .Ris => read_ris(source),
+                _ => read_csl_json(source)?,
+            }
+            add_bib_entries(entries, mut notes.citations.entries)
+        }
+        notes.citations.all = true
+    } else if input_format == .Epub || input_format == .Docx || input_format == .Odt {
+        let inputs: Vec<str> = if options.inputs.is_empty() { ["-"] } else { options.inputs.clone() }
+        for path in inputs {
+            let bytes = if path == "-" {
+                std.bytes.Bytes.into_vec(std.sys.Stdio.read_all_bytes(std.u64.MAX)?)
+            } else { std.sys.Fs.read(path)? }
+            let input = match input_format {
+                .Epub => read_epub(bytes, mut metadata, options.extract_media)?,
+                .Odt => if options.extract_media.is_empty() { read_odt(bytes, mut metadata)? }
+                    else { read_odt_with_media(bytes, mut metadata, options.extract_media)? },
+                _ => if options.extract_media.is_empty() { read_docx(bytes, mut metadata)? }
+                    else { read_docx_with_media(bytes, mut metadata, options.extract_media)? },
+            }
+            if options.file_scope && options.inputs.len() > 1 { apply_file_scope(mut input, path, options.inputs) }
+            for block in move input { blocks.push(move block) }
+        }
+    } else if options.inputs.is_empty() {
+        blocks = read_input(read_source("-")?, input_format, format, options, mut notes, mut metadata)?
+    } else if options.file_scope || input_format == .Json || input_format == .Ipynb {
+        for path in options.inputs {
+            let input = read_input(read_source(path)?, input_format, format, options, mut notes, mut metadata)?
+            if options.file_scope && options.inputs.len() > 1 { apply_file_scope(mut input, path, options.inputs) }
+            for block in move input { blocks.push(move block) }
+        }
+    } else {
+        let source = ""
+        for i in 0..options.inputs.len() {
+            if i > 0 { source.push("\n\n") }
+            source.push(read_source(options.inputs[i])?)
+        }
+        blocks = read_input(source, input_format, format, options, mut notes, mut metadata)?
+    }
+    for key in options.metadata.keys_view() { metadata.insert(key.clone(), options.metadata.get(key) ?? "") }
+    if options.citeproc {
+        if format != .Html && format != .Plain && format != .Pdf {
+            fail UsageError { message: "the native citation processor currently supports HTML, plain text, and PDF" }
+        }
+        let additional = load_citations(options, metadata)?
+        add_bib_entries(notes.citations.entries, mut additional.entries)
+        additional.all = additional.all || notes.citations.all
+        notes.citations = move additional
+    }
+    shift_headings(mut blocks, options.heading_shift)
+    let markdown = input_format != .Plain
+    if !options.filters.is_empty() && !notes.definitions.is_empty() {
+        fail UsageError { message: "the JSON filter bridge does not yet support footnotes" }
+    }
+    run_document_filters(mut blocks, markdown, mut metadata, options, format)?
+    place_captions(mut blocks, options)
+    markdown = markdown || !options.filters.is_empty()
+    if format == .Epub || format == .Docx || format == .Odt {
+        let archive = match format {
+            .Epub => write_epub(blocks, markdown, metadata, options, mut notes)?,
+            .Odt => write_odt_with_resources(blocks, markdown, metadata, options)?,
+            _ => write_docx_with_resources(blocks, markdown, metadata, options)?,
+        }
+        if options.output == "-" { std.sys.Stdio.write_out(archive)? }
+        else { std.sys.Fs.write(options.output, archive)? }
+        return
+    }
+    let toc = ""
+    if format == .Html && (options.toc || options.number_sections || options.section_divs) {
+        let ids: Set<str> = Set.new()
+        assign_heading_ids(mut blocks, mut ids)
+        let entries = section_entries(mut blocks, options)
+        if !entries.is_empty() {
+            let i: u64 = 0
+            toc_list(entries, mut i, 0, html_escape(options.id_prefix), mut toc)
+        }
+    }
+    let body = match format {
+        .Pdf => write_pdf_notes(blocks, markdown, mut notes),
+        .Bibtex => write_bibtex(notes.citations.entries),
+        .Biblatex => write_biblatex(notes.citations.entries),
+        .Csljson => write_csl_json(notes.citations.entries),
+        .Ipynb => write_notebook_with_output(blocks, markdown, metadata, options.ipynb_output),
+        .Json => write_pandoc_json(blocks, markdown, metadata, options.metadata),
+        .Rtf => write_rtf_with_resources(blocks, markdown, options.standalone, metadata, notes, options)?,
+        .Man => write_man(blocks, markdown, options.standalone, metadata, mut notes),
+        .Typst => write_typst_config(blocks, markdown, options.standalone, metadata, notes, options.syntax_highlight),
+        .Rst => write_rst_document(blocks, markdown, options.standalone, metadata, notes),
+        .Org => {
+            let org = write_org_with_notes(blocks, markdown, options.standalone, mut notes)
+            if options.standalone { "${org_metadata_header(metadata)}$org" } else { move org }
+        },
+        .Latex => write_latex_division(blocks, markdown, options.standalone, options.latex_division),
+        .Markdown if !options.output_dialect.is_empty() => write_dialect(blocks, options.output_dialect, markdown, mut notes),
+        _ => write_document_notes(blocks, format, markdown, mut notes),
+    }
+    let prefixed = if format == .Html && !options.id_prefix.is_empty() {
+        let prefix = html_escape(options.id_prefix)
+        body.replace(" id=\"", " id=\"$prefix").replace(" href=\"#", " href=\"#$prefix")
+    } else { move body }
+    let resources = if format == .Html && options.embed_resources {
+        embed_html_images(prefixed, options)?
+    } else { move prefixed }
+    let document = if options.standalone && format == .Html {
+        standalone_html(resources, toc, options, mut metadata)?
+    } else { move resources }
+    let document = if document.is_empty() { "\n" } else { move document }
+    let text = if options.ascii && format == .Html { html_ascii(document) } else { move document }
+    let output = if format != .Pdf && options.eol == "crlf" { text.replace("\n", "\r\n") } else { move text }
+    report_cite_warnings(notes.citations, options)?
+    if options.output == "-" {
+        std.sys.Stdio.write_out(output)?
+    } else {
+        std.sys.write_text(options.output, output)?
+    }
+    if options.fail_if_warnings && notes.citations.missing.len() > 0 { fail WarningsFound {} }
+}
+
+fn help_text() -> str {
+    "Usage: blutdoc [OPTIONS] [FILE...]\n\n  -f, -r, --from, --read FORMAT\n  -t, -w, --to, --write FORMAT\n  -o, --output FILE\n  -s, --standalone[=true|false]\n  -M, --metadata KEY[=VALUE]\n      --metadata-file FILE\n  -C, --citeproc\n      --bibliography FILE\n      --csl FILE\n      --fail-if-warnings[=true|false]\n      --quiet\n      --log FILE\n  -d, --defaults FILE\n      --dump-args\n      --ignore-args\n  -V, --variable KEY[=VALUE]\n  -F, --filter PROGRAM\n      --template FILE\n  -T, --title-prefix STRING\n  -c, --css URL\n  -H, --include-in-header FILE\n  -B, --include-before-body FILE\n  -A, --include-after-body FILE\n      --toc[=true|false], --table-of-contents[=true|false]\n      --toc-depth NUMBER\n  -N, --number-sections[=true|false]\n      --number-offset NUMBERS\n      --top-level-division section|chapter|part\n      --id-prefix STRING\n      --file-scope[=true|false]\n      --strip-comments[=true|false]\n      --ascii[=true|false]\n  -p, --preserve-tabs[=true|false]\n      --tab-stop NUMBER\n      --mathml, --math-method=mathml\n      --eol lf|crlf|native\n      --ipynb-output all|none|best\n      --shift-heading-level-by NUMBER\n      --base-header-level NUMBER\n      --wrap=auto|none|preserve\n      --columns NUMBER\n      --resource-path SEARCHPATH\n      --extract-media DIRECTORY\n      --data-dir DIRECTORY\n      --variable-json KEY[:JSON]\n      --markdown-headings atx|setext\n      --reference-links[=true|false]\n      --reference-location block|section|document\n      --figure-caption-position above|below\n      --table-caption-position above|below\n      --default-image-extension EXTENSION\n      --embed-resources[=true|false]\n      --self-contained[=true|false]\n  -D, --print-default-template FORMAT\n      --epub-subdirectory DIRNAME\n      --epub-cover-image FILE\n      --epub-title-page[=true|false]\n      --split-level NUMBER, --epub-chapter-level NUMBER\n      --epub-metadata FILE\n      --epub-embed-font FILE\n      --section-divs[=true|false]\n      --syntax-highlighting=none, --no-highlight\n      --completion SHELL\n      --bash-completion\n      --list-highlight-languages\n      --list-input-formats\n      --list-output-formats\n  -v, --version\n  -h, --help\n\nUse - for stdin or stdout.\n"
+}
+
+fn run(args: Vec<str>) needs { std.sys.Stdio, std.sys.Fs, std.sys.Process } fails { UsageError, WarningsFound, std.sys.IoError, std.Malformed } {
+    let options = Options {}
+    let positional = false
+    let operands: Vec<str> = []
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i]
+        i = i + 1
+        if positional || arg == "-" || !arg.starts_with("-") {
+            operands.push(arg.clone())
+            continue
+        }
+        let eq = arg.find("=") ?? arg.len()
+        let attached = !arg.starts_with("--") && eq > 2
+        let flag_end = if attached { 2 } else { eq }
+        let flag = arg[0..flag_end].clone()
+        let boolean = if attached { arg[2..arg.len()].clone() }
+            else if eq < arg.len() { arg[eq + 1..arg.len()].clone() }
+            else { "" }
+        match flag {
+            "--" if arg == "--" => positional = true,
+            "-h" | "--help" if arg == flag => { std.sys.Stdio.write_out(help_text())?; return },
+            "-v" | "--version" if arg == flag => { std.sys.Stdio.write_out("blutdoc 0.1.0\n")?; return },
+            "--list-highlight-languages" if arg == flag => { std.sys.Stdio.write_out("bash\njson\nsh\n")?; return },
+            "--list-input-formats" if arg == flag => { std.sys.Stdio.write_out("biblatex\nbibtex\ncommonmark\ncommonmark_x\ncsljson\ncsv\ndocx\nepub\nepub3\ngfm\nhtml\nipynb\njson\nlatex\nmarkdown\nodt\norg\nplain\nris\nrst\ntsv\n")?; return },
+            "--list-output-formats" if arg == flag => { std.sys.Stdio.write_out("biblatex\nbibtex\ncommonmark\ncommonmark_x\ncsljson\ndocx\nepub\nepub3\ngfm\nhtml\nhtml5\nipynb\njson\nlatex\nman\nmarkdown\nodt\norg\npdf\nplain\nrst\nrtf\ntypst\n")?; return },
+            "-s" | "--standalone" => options.standalone = boolean_flag(flag, boolean)?,
+            "--toc" | "--table-of-contents" => options.toc = boolean_flag(flag, boolean)?,
+            "-N" | "--number-sections" => options.number_sections = boolean_flag(flag, boolean)?,
+            "--epub-title-page" => options.epub_title_page = boolean_flag(flag, boolean)?,
+            "--embed-resources" => options.embed_resources = boolean_flag(flag, boolean)?,
+            "--self-contained" => {
+                options.embed_resources = boolean_flag(flag, boolean)?
+                options.standalone = options.embed_resources
+            },
+            "-D" | "--print-default-template" => {
+                let format = if attached { boolean.clone() } else { option_value(args, arg, flag, eq, mut i)? }
+                if format != "html" && format != "html5" { fail UsageError { message: "built-in template is available for HTML" } }
+                std.sys.Stdio.write_out(default_html_template())?
+                return
+            },
+            "--reference-links" => options.reference_links = boolean_flag(flag, boolean)?,
+            "--section-divs" => options.section_divs = boolean_flag(flag, boolean)?,
+            "--file-scope" => options.file_scope = boolean_flag(flag, boolean)?,
+            "--strip-comments" => options.strip_comments = boolean_flag(flag, boolean)?,
+            "--ascii" => options.ascii = boolean_flag(flag, boolean)?,
+            "-p" | "--preserve-tabs" => options.preserve_tabs = boolean_flag(flag, boolean)?,
+            "--bash-completion" if arg == flag => { std.sys.Stdio.write_out(shell_completion("bash")?)?; return },
+            "--completion" => {
+                let shell = option_value(args, arg, flag, eq, mut i)?
+                std.sys.Stdio.write_out(shell_completion(shell)?)?
+                return
+            },
+            "--mathml" if arg == flag => options.mathml = true,
+            "-C" | "--citeproc" if arg == flag => options.citeproc = true,
+            "--quiet" if arg == flag => options.quiet = true,
+            "--fail-if-warnings" => options.fail_if_warnings = boolean_flag(flag, boolean)?,
+            "--no-highlight" if arg == flag => options.syntax_highlight = false,
+            "--dump-args" if arg == flag => options.dump_args = true,
+            "--ignore-args" if arg == flag => options.ignore_args = true,
+            "-d" | "--defaults" => {
+                let path = if attached { boolean.clone() } else { option_value(args, arg, flag, eq, mut i)? }
+                read_defaults(path, mut options)?
+            },
+            "-f" | "-r" | "--from" | "--read" | "-t" | "-w" | "--to" | "--write" |
+            "-o" | "--output" | "--wrap" | "--math-method" | "--syntax-highlighting" |
+            "-M" | "--metadata" | "--metadata-file" | "--bibliography" | "--csl" | "--log" | "-F" | "--filter" | "-V" | "--variable" | "--template" |
+            "-T" | "--title-prefix" | "-c" | "--css" | "-H" | "--include-in-header" |
+            "-B" | "--include-before-body" | "-A" | "--include-after-body" |
+            "--resource-path" | "--extract-media" | "--data-dir" | "--variable-json" | "--figure-caption-position" | "--table-caption-position" | "--markdown-headings" | "--reference-location" | "--default-image-extension" | "--epub-subdirectory" | "--epub-cover-image" | "--split-level" | "--epub-chapter-level" | "--epub-metadata" | "--epub-embed-font" | "--columns" | "--top-level-division" | "--id-prefix" | "--toc-depth" | "--number-offset" | "--eol" | "--ipynb-output" | "--tab-stop" | "--shift-heading-level-by" | "--base-header-level" => {
+                let value = if attached { boolean.clone() } else { option_value(args, arg, flag, eq, mut i)? }
+                set_option(mut options, flag, value)?
+            },
+            _ => fail UsageError { message: "unknown option '$arg'" },
+        }
+    }
+    if !options.ignore_args { for path in move operands { options.inputs.push(move path) } }
+    convert(options)?
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        try {
+            run(std.os.args())?
+            0
+        } catch {
+            WarningsFound { .. } => { std.sys.Stdio.eprintln("Failing because there were warnings."); 3 },
+            UsageError { message } => { std.sys.Stdio.eprintln("blutdoc: $message"); 2 },
+            std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("blutdoc: $path: $kind"); 1 },
+            std.Malformed { .. } => { std.sys.Stdio.eprintln("blutdoc: input is not valid UTF-8"); 1 },
+        }
+    }
+}

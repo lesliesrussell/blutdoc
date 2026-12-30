@@ -1,0 +1,454 @@
+namespace blutdoc
+
+struct TexReadCommand {
+    name: str,
+    end: u64,
+    starred: bool = false,
+}
+
+struct TexReadContext {
+    chapter: bool = false,
+    metadata: Map<str, str> = Map.new(),
+}
+
+fn tex_read_command(source: str, at: u64) -> Option<TexReadCommand> {
+    if at + 1 >= source.len() || source.byte(at) != 92 { return .None }
+    let start = at + 1
+    let end = start
+    while end < source.len() && std.text.is_ascii_alpha(source.byte(end)) { end = end + 1 }
+    if end == start {
+        end = start + 1
+        while end < source.len() && !source.is_char_boundary(end) { end = end + 1 }
+    }
+    let name = source[start..end].clone()
+    let starred = end < source.len() && source.byte(end) == 42
+    .Some(TexReadCommand { name, end: if starred { end + 1 } else { end }, starred })
+}
+
+fn tex_read_gap(source: str, at: u64) -> u64 {
+    let i = at
+    while i < source.len() {
+        let byte = source.byte(i)
+        if byte == 37 {
+            let line = source.find_from("\n", i + 1) ?? source.len()
+            i = std.num.min(line + 1, source.len())
+        } else if html_space(byte) { i = i + 1 }
+        else { break }
+    }
+    i
+}
+
+fn tex_read_group(source: str, mut cursor: u64, opening: u8, closing: u8) -> Option<str> {
+    let first = tex_read_gap(source, cursor)
+    if first >= source.len() || source.byte(first) != opening { return .None }
+    let depth: u64 = 1
+    let i = first + 1
+    while i < source.len() {
+        let byte = source.byte(i)
+        if byte == 92 {
+            let .Some(command) = tex_read_command(source, i) else { break }
+            i = command.end
+            continue
+        }
+        if byte == 37 {
+            let line = source.find_from("\n", i + 1) ?? source.len()
+            i = std.num.min(line + 1, source.len())
+            continue
+        }
+        if byte == opening { depth = depth + 1 }
+        if byte == closing {
+            depth = depth - 1
+            if depth == 0 {
+                cursor = i + 1
+                return .Some(source[first + 1..i].clone())
+            }
+        }
+        i = i + 1
+    }
+    .None
+}
+
+fn tex_read_arg(source: str, mut cursor: u64) -> Option<str> {
+    tex_read_group(source, mut cursor, 123, 125)
+}
+
+fn tex_read_opt(source: str, mut cursor: u64) -> Option<str> {
+    tex_read_group(source, mut cursor, 91, 93)
+}
+
+fn tex_verb_end(source: str, at: u64) -> u64 {
+    if at >= source.len() { return at }
+    let delim = source.byte(at)
+    if delim >= 128 || html_space(delim) { return at }
+    let end = at + 1
+    while end < source.len() && source.byte(end) != delim && source.byte(end) != 10 { end = end + 1 }
+    if end < source.len() && source.byte(end) == delim { end + 1 } else { at }
+}
+
+fn tex_url_text(value: str) -> str {
+    value.replace(r#"\%"#, "%").replace(r#"\&"#, "&").replace(r#"\#"#, "#").replace(r#"\_"#, "_")
+}
+
+fn tex_strip_comments(source: str) -> str {
+    let result = ""
+    let i: u64 = 0
+    let start: u64 = 0
+    while i < source.len() {
+        let byte = source.byte(i)
+        if byte == 37 {
+            result.push(source[start..i])
+            let line = source.find_from("\n", i + 1) ?? source.len()
+            i = std.num.min(line + 1, source.len())
+            start = i
+        } else if byte == 92 && i + 1 < source.len() {
+            if tex_read_command(source, i) is .Some(command) {
+                i = if command.name == "verb" { tex_verb_end(source, command.end) } else { command.end }
+            } else { i = i + 2 }
+        } else { i = i + 1 }
+    }
+    result.push(source[start..source.len()])
+    result
+}
+
+fn tex_inline_literal(text: str) -> str {
+    let smart = text.replace("---", "—").replace("--", "–").replace("``", "“").replace("''", "”").replace("~", " ")
+    html_literal(smart)
+}
+
+fn tex_inline_command(command: TexReadCommand, source: str, mut cursor: u64, depth: u64) -> str {
+    let name = command.name
+    match name {
+        "%" | "&" | "#" | "_" | "{" | "}" | "$" => return html_literal(name),
+        " " => return " ",
+        "and" => return ", ",
+        "~" => return "~",
+        "\\" | "newline" | "linebreak" => return "\\\n",
+        "textbackslash" => {
+            let _ = tex_read_arg(source, mut cursor)
+            return "\\\\"
+        },
+        "textasciitilde" | "textasciicircum" | "textless" | "textgreater" |
+        "ldots" | "dots" | "textemdash" | "textendash" | "LaTeX" | "TeX" => {
+            let next = cursor
+            if tex_read_arg(source, mut next) is .Some(value) {
+                if value.is_empty() { cursor = next }
+            }
+            return match name {
+                "textasciitilde" => "\\~",
+                "textasciicircum" => "\\^",
+                "textless" => "<",
+                "textgreater" => ">",
+                "textemdash" => "—",
+                "textendash" => "–",
+                "LaTeX" => "LaTeX",
+                "TeX" => "TeX",
+                _ => "…",
+            }
+        },
+        "verb" => {
+            let end = tex_verb_end(source, cursor)
+            if end <= cursor { return "" }
+            let value = source[cursor + 1..end - 1].clone()
+            cursor = end
+            return html_code_span(HtmlNode { text: value })
+        },
+        "(" | "[" => {
+            let marker = if name == "(" { "\\)" } else { "\\]" }
+            let close = source.find_from(marker, cursor) ?? source.len()
+            if close < source.len() {
+                let value = source[cursor..close].trim()
+                cursor = close + 2
+                return if name == "(" { "$$$value$$" } else { "$$$$$value$$$$" }
+            }
+            return ""
+        },
+        "label" | "index" => {
+            let _ = tex_read_arg(source, mut cursor)
+            return ""
+        },
+        "includegraphics" => {
+            let _ = tex_read_opt(source, mut cursor)
+            let url = tex_read_arg(source, mut cursor) ?? ""
+            return if url.is_empty() { "" } else { "![]${html_link_destination(tex_url_text(url), "")}" }
+        },
+        "url" | "nolinkurl" => {
+            let url = tex_read_arg(source, mut cursor) ?? ""
+            if url.is_empty() { return "" }
+            let label = html_literal(url)
+            return if name == "url" { "[$label]${html_link_destination(tex_url_text(url), "")}" } else { move label }
+        },
+        "href" | "hyperlink" => {
+            let target = tex_read_arg(source, mut cursor) ?? ""
+            let value = tex_read_arg(source, mut cursor) ?? ""
+            let label = tex_read_inline(value, depth + 1)
+            let url = if name == "href" { tex_url_text(target) } else { "#$target" }
+            if !target.is_empty() { return "[$label]${html_link_destination(url, "")}" }
+            return label
+        },
+        _ => (),
+    }
+    let value = tex_read_arg(source, mut cursor) ?? ""
+    if value.is_empty() { return "" }
+    if name == "texttt" {
+        let literal = value.replace("\\ ", " ").replace("\\_", "_").replace("\\%", "%").replace("\\&", "&")
+        return html_code_span(HtmlNode { text: literal })
+    }
+    let contents = tex_read_inline(value, depth + 1)
+    match name {
+        "emph" | "textit" | "textsl" => html_marked(contents, if contents.contains("*") { "_" } else { "*" }),
+        "textbf" => html_marked(contents, if contents.contains("*") { "__" } else { "**" }),
+        "sout" | "st" => "~~$contents~~",
+        "textsuperscript" => "^${contents}^",
+        "textsubscript" => "~${contents}~",
+        _ => move contents,
+    }
+}
+
+fn tex_read_inline(source: str, depth: u64) -> str {
+    if depth >= 40 { return tex_inline_literal(source) }
+    let text = tex_strip_comments(source)
+    let out = ""
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        let byte = text.byte(i)
+        if byte == 92 {
+            if tex_read_command(text, i) is .Some(command) {
+                out.push(tex_inline_literal(text[start..i]))
+                let after = command.end
+                out.push(tex_inline_command(command, text, mut after, depth))
+                i = after
+                start = i
+                continue
+            }
+        } else if byte == 123 {
+            let after = i
+            if tex_read_arg(text, mut after) is .Some(value) {
+                out.push(tex_inline_literal(text[start..i]))
+                out.push(tex_read_inline(value, depth + 1))
+                i = after
+                start = i
+                continue
+            }
+        } else if byte == 36 {
+            let count = std.num.min(fence_length(text[i..text.len()], 36), 2)
+            let mark = text[i..i + count]
+            let end = text.find_from(mark, i + count) ?? text.len()
+            if end < text.len() {
+                out.push(tex_inline_literal(text[start..i]))
+                out.push(text[i..end + count])
+                i = end + count
+                start = i
+                continue
+            }
+        }
+        i = i + 1
+        while i < text.len() && !text.is_char_boundary(i) { i = i + 1 }
+    }
+    out.push(tex_inline_literal(text[start..text.len()]))
+    out
+}
+
+fn tex_heading_level(name: str, chapter: bool) -> u64 {
+    let offset: u64 = if chapter { 1 } else { 0 }
+    match name {
+        "part" | "chapter" => 1,
+        "section" => 1 + offset,
+        "subsection" => 2 + offset,
+        "subsubsection" => 3 + offset,
+        "paragraph" => 4 + offset,
+        "subparagraph" => 5 + offset,
+        _ => 0,
+    }
+}
+
+fn tex_is_block_command(name: str) -> bool {
+    if tex_heading_level(name, false) > 0 { return true }
+    match name {
+        "begin" | "end" | "item" | "documentclass" | "usepackage" | "title" | "author" |
+        "date" | "subtitle" | "maketitle" | "tableofcontents" | "newcommand" | "renewcommand" |
+        "providecommand" | "setcounter" | "noindent" | "bigskip" | "medskip" | "smallskip" |
+        "clearpage" | "newpage" => true,
+        _ => false,
+    }
+}
+
+fn tex_paragraph_end(source: str, start: u64) -> u64 {
+    let i = start
+    let depth: u64 = 0
+    while i < source.len() {
+        let byte = source.byte(i)
+        if byte == 10 && depth == 0 {
+            let next = i + 1
+            while next < source.len() && (source.byte(next) == 32 || source.byte(next) == 9) { next = next + 1 }
+            if next == source.len() || source.byte(next) == 10 { break }
+        } else if byte == 37 {
+            let after = source.find_from("\n", i + 1) ?? source.len()
+            i = std.num.min(after + 1, source.len())
+            continue
+        } else if byte == 92 {
+            if tex_read_command(source, i) is .Some(command) {
+                if depth == 0 && tex_is_block_command(command.name) && i > start { break }
+                i = if command.name == "verb" { tex_verb_end(source, command.end) } else { command.end }
+                continue
+            }
+        } else if byte == 123 { depth = depth + 1 }
+        else if byte == 125 && depth > 0 { depth = depth - 1 }
+        i = i + 1
+    }
+    i
+}
+
+fn tex_read_verbatim(source: str, environment: str, mut cursor: u64, classes: Vec<str>) -> Block {
+    let marker = "\\end{$environment}"
+    let end = source.find_from(marker, cursor) ?? source.len()
+    let start = cursor
+    while start < end && (source.byte(start) == 32 || source.byte(start) == 9) { start = start + 1 }
+    if start < end && source.byte(start) == 10 { start = start + 1 }
+    let code = source[start..end].clone()
+    cursor = if end == source.len() { end } else { end + marker.len() }
+    Block { kind: .Code, lines: code.lines(), classes: classes.clone(), html_origin: true }
+}
+
+fn tex_read_list(source: str, name: str, mut cursor: u64, mut context: TexReadContext, depth: u64) -> Block {
+    let kind = if name == "enumerate" { BlockKind.OrderedList } else { BlockKind.BulletList }
+    let block = Block { kind, level: 1, loose: true, html_origin: true, info: "DefaultDelim" }
+    let _ = tex_read_opt(source, mut cursor)
+    while cursor < source.len() {
+        cursor = tex_read_gap(source, cursor)
+        let .Some(command) = tex_read_command(source, cursor) else { break }
+        if command.name == "end" {
+            let end = command.end
+            if (tex_read_arg(source, mut end) ?? "") == name { cursor = end }
+            break
+        }
+        if command.name == "setcounter" && name == "enumerate" && block.items.is_empty() {
+            cursor = command.end
+            let counter = tex_read_arg(source, mut cursor) ?? ""
+            let value = tex_read_arg(source, mut cursor) ?? ""
+            if counter.starts_with("enum") {
+                let parsed = std.num.parse_u64(value) ?? 0
+                if parsed < 4294967296 { block.level = parsed + 1 }
+            }
+            continue
+        }
+        if command.name != "item" { break }
+        cursor = command.end
+        let _ = tex_read_opt(source, mut cursor)
+        let item = tex_read_blocks(source, mut cursor, mut context, name, true, depth + 1)
+        block.items.push(move item)
+    }
+    block
+}
+
+fn tex_read_blocks(source: str, mut cursor: u64, mut context: TexReadContext, enclosing: str, items: bool, depth: u64) -> Vec<Block> {
+    if depth >= 60 { return [] }
+    let blocks: Vec<Block> = []
+    while cursor < source.len() {
+        cursor = tex_read_gap(source, cursor)
+        if cursor >= source.len() { break }
+        if tex_read_command(source, cursor) is .Some(command) {
+            let name = command.name
+            let level = tex_heading_level(name, context.chapter)
+            if level > 0 {
+                cursor = command.end
+                let _ = tex_read_opt(source, mut cursor)
+                let title = tex_read_arg(source, mut cursor) ?? ""
+                let identifier = ""
+                let after = tex_read_gap(source, cursor)
+                if tex_read_command(source, after) is .Some(label) {
+                    if label.name == "label" {
+                        cursor = label.end
+                        identifier = tex_read_arg(source, mut cursor) ?? ""
+                    }
+                }
+                let classes: Vec<str> = if command.starred { ["unnumbered"] } else { [] }
+                blocks.push(Block { kind: .Heading, level, lines: [tex_read_inline(title, 0)], classes,
+                    identifier, explicit_id: !identifier.is_empty() })
+                continue
+            }
+            if name == "begin" || name == "end" {
+                if name == "end" && items { break }
+                cursor = command.end
+                let environment = tex_read_arg(source, mut cursor) ?? ""
+                if name == "end" {
+                    if enclosing == environment || items { break }
+                    continue
+                }
+                if environment == "verbatim" || environment == "verbatim*" || environment == "Verbatim" {
+                    if environment == "Verbatim" { let _ = tex_read_opt(source, mut cursor) }
+                    blocks.push(tex_read_verbatim(source, environment, mut cursor, []))
+                } else if environment == "lstlisting" || environment == "minted" {
+                    let options = tex_read_opt(source, mut cursor) ?? ""
+                    let language = if environment == "minted" { tex_read_arg(source, mut cursor) ?? "" }
+                        else { tex_listing_language(options) }
+                    let classes: Vec<str> = if language.is_empty() { [] } else { [language] }
+                    blocks.push(tex_read_verbatim(source, environment, mut cursor, classes))
+                } else if environment == "equation" || environment == "equation*" || environment == "displaymath" ||
+                    environment == "align" || environment == "align*" {
+                    let marker = "\\end{$environment}"
+                    let end = source.find_from(marker, cursor) ?? source.len()
+                    let value = source[cursor..end].trim()
+                    let math = if environment.starts_with("align") { "\\begin{aligned}$value\\end{aligned}" } else { value.clone() }
+                    if !math.is_empty() {
+                        blocks.push(Block { kind: .Paragraph, lines: ["$$$$$math$$$$"], html_origin: true })
+                    }
+                    cursor = if end == source.len() { end } else { end + marker.len() }
+                } else if environment == "itemize" || environment == "enumerate" {
+                    blocks.push(tex_read_list(source, environment, mut cursor, mut context, depth))
+                } else {
+                    let children = tex_read_blocks(source, mut cursor, mut context, environment, false, depth + 1)
+                    if environment == "quote" || environment == "quotation" {
+                        blocks.push(Block { kind: .Quote, children })
+                    } else {
+                        for child in move children { blocks.push(move child) }
+                    }
+                }
+                continue
+            }
+            if items && name == "item" { break }
+            if tex_is_block_command(name) {
+                cursor = command.end
+                if name == "title" || name == "author" || name == "date" || name == "subtitle" {
+                    let _ = tex_read_opt(source, mut cursor)
+                    let value = tex_read_arg(source, mut cursor) ?? ""
+                    context.metadata.insert(name.clone(), tex_read_inline(value, 0))
+                } else if name == "documentclass" || name == "usepackage" {
+                    let _ = tex_read_opt(source, mut cursor)
+                    let _ = tex_read_arg(source, mut cursor)
+                } else if name == "newcommand" || name == "renewcommand" || name == "providecommand" || name == "setcounter" {
+                    let _ = tex_read_arg(source, mut cursor)
+                    let _ = tex_read_opt(source, mut cursor)
+                    let _ = tex_read_opt(source, mut cursor)
+                    let _ = tex_read_arg(source, mut cursor)
+                }
+                continue
+            }
+        }
+        let end = tex_paragraph_end(source, cursor)
+        if end <= cursor { break }
+        let text = tex_read_inline(source[cursor..end].trim(), 0).trim()
+        if !text.is_empty() { blocks.push(Block { kind: .Paragraph, lines: [text], html_origin: true }) }
+        cursor = end
+    }
+    blocks
+}
+
+fn tex_listing_language(options: str) -> str {
+    for part in options.split(",") {
+        let index = part.find("=") ?? part.len()
+        if index == part.len() || part[0..index].trim() != "language" { continue }
+        let value = part[index + 1..part.len()].trim().lower()
+        return value
+    }
+    ""
+}
+
+fn read_latex(source: str, mut metadata: Map<str, str>) -> Vec<Block> {
+    let text = source.replace("\r\n", "\n").replace("\r", "\n")
+    let context = TexReadContext { chapter: text.contains("\\chapter{") || text.contains("\\chapter*{") }
+    let cursor: u64 = 0
+    let blocks = tex_read_blocks(text, mut cursor, mut context, "", false, 0)
+    for key in context.metadata.keys_view() { metadata.insert(key.clone(), context.metadata.get(key) ?? "") }
+    blocks
+}

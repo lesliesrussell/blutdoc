@@ -1,0 +1,38 @@
+namespace blutdoc
+
+test "reStructuredText writes Markdown blocks and duplicate heading targets" {
+    let source = "# Field notes\n\nA *brief* report with **important** findings, `literal text`, and a [reference](https://example.org).\n\n## Field notes\n\n- One\n- Two\n  - Two A\n  - Two B\n\n3. Three\n4. Four\n\n> A quotation.\n>\n> > A nested quotation.\n\n~~~text\n<&>\n~~~\n"
+    let expected = "Field notes\n===========\n\nA *brief* report with **important** findings, ``literal text``, and a `reference <https://example.org>`__.\n\n.. _field-notes-1:\n\nField notes\n-----------\n\n- One\n- Two\n\n  - Two A\n  - Two B\n\n3. Three\n4. Four\n\n..\n\n   A quotation.\n\n      A nested quotation.\n\n.. code:: text\n\n   <&>\n"
+    assert write_rst(read_document(source, true), true, false) == expected
+}
+
+test "reStructuredText writes simple tables and image directives" {
+    let source = "| Left | Center | Right |\n| :--- | :----: | ----: |\n| *east* | `x|y` | 12 |\n| west | none | 42 |\n\n![A fox](fox.png \"Field photo\")\n\nA ![icon](one.png) and ![icon](two.png)."
+    let expected = "====== ======= =====\nLeft   Center  Right\n====== ======= =====\n*east* ``x|y`` 12\nwest   none    42\n====== ======= =====\n\n.. figure:: fox.png\n   :alt: A fox\n\n   A fox\n\nA |icon| and |image1|.\n\n.. |icon| image:: one.png\n.. |image1| image:: two.png\n"
+    assert write_rst(read_document(source, true), true, false) == expected
+}
+
+test "reStructuredText writes single-column grid tables and hard line breaks" {
+    let source = "| A |\n| - |\n| B |\n| C |\n\nOne &amp; two  \nThree."
+    let expected = "+---+\n| A |\n+===+\n| B |\n+---+\n| C |\n+---+\n\n| One & two\n| Three.\n"
+    assert write_rst(read_document(source, true), true, false) == expected
+}
+
+test "standalone reStructuredText renders document metadata" {
+    let metadata: Map<str, str> = Map.new()
+    metadata.insert("title", "A *note*")
+    metadata.insert("subtitle", "A subtitle")
+    metadata.insert("author", "Ada")
+    metadata.insert("date", "2026-12-28")
+    metadata.insert("abstract", "A summary.")
+    let expected = "========\nA *note*\n========\n----------\nA subtitle\n----------\n\n:Author: Ada\n:Date: 2026-12-28\n:Abstract:\n   A summary.\n\nTopic\n=====\n\nContent.\n"
+    assert write_rst_with_metadata(read_document("# Topic\n\nContent.", true), true, true, metadata) == expected
+}
+
+test "reStructuredText numbers footnote references in order and indents definitions" {
+    let source = "A note here.[^k] Same one again [^k].\n\n[^k]: One *paragraph*.\n\n    A second paragraph.\n"
+    let notes = NoteState {}
+    let content = extract_notes(source, mut notes)
+    let expected = "A note here. [1]_ Same one again  [2]_.\n\n.. [1]\n   One *paragraph*.\n\n   A second paragraph.\n\n.. [2]\n   One *paragraph*.\n\n   A second paragraph.\n"
+    assert write_rst_document(read_document(content, true), true, false, Map.new(), notes) == expected
+}

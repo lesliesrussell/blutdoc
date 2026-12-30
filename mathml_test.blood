@@ -1,0 +1,40 @@
+namespace blutdoc
+
+test "MathML renders inline scripts, Greek, fractions, and radicals" {
+    let source = "Here $$x_i^2 + \\alpha = \\frac{1}{\\sqrt{y}}$$."
+    let .Some((math, end)) = mathml_at(source, 5) else { assert false; return }
+    let expected = "<math display=\"inline\" xmlns=\"http://www.w3.org/1998/Math/MathML\"><semantics><mrow><msubsup><mi>x</mi><mi>i</mi><mn>2</mn></msubsup><mo>+</mo><mi>α</mi><mo>=</mo><mfrac><mn>1</mn><msqrt><mi>y</mi></msqrt></mfrac></mrow><annotation encoding=\"application/x-tex\">x_i^2 + \\alpha = \\frac{1}{\\sqrt{y}}</annotation></semantics></math>"
+    assert math == expected
+    assert end == source.len() - 1
+}
+
+test "MathML renders display limits, indexed roots, and stretchy fences" {
+    let source = "$$$$\n\\sum_{i=1}^n + \\sqrt[3]{x}\\left(\\frac{a}{b}\\right)\n$$$$"
+    let .Some((math, end)) = mathml_at(source, 0) else { assert false; return }
+    assert math.starts_with("<math display=\"block\"")
+    assert math.contains("<munderover><mo>∑</mo><mrow><mi>i</mi><mo>=</mo><mn>1</mn></mrow><mi>n</mi></munderover>")
+    assert math.contains("<mroot><mi>x</mi><mn>3</mn></mroot><mrow><mo stretchy=\"true\" form=\"prefix\">(</mo><mfrac><mi>a</mi><mi>b</mi></mfrac><mo stretchy=\"true\" form=\"postfix\">)</mo></mrow>")
+    assert end == source.len()
+}
+
+test "MathML escapes XML and rejects malformed math and accidental currency" {
+    let .Some((math, _)) = mathml_at("$$a < \\text{x & y}$$", 0) else { assert false; return }
+    assert math.contains("<mo>&lt;</mo><mtext mathvariant=\"normal\">x &amp; y</mtext>")
+    assert math.contains("a &lt; \\text{x &amp; y}")
+    assert mathml_at("$$10 and $$20", 0).is_none()
+    assert mathml_at("$$ x$$", 0).is_none()
+    assert mathml_at("$$x $$", 0).is_none()
+    assert mathml_at("$$\\unknown{x}$$", 0).is_none()
+    assert mathml_at("$$\\frac{1}{2$$", 0).is_none()
+    assert mathml_at("$$x^{2$$", 0).is_none()
+}
+
+test "MathML renders matrix cells and rejects mismatched environments" {
+    let source = "$$\\begin{pmatrix}a+b&c\\\\d&e\\end{pmatrix}$$"
+    let .Some((math, _)) = mathml_at(source, 0) else { assert false; return }
+    assert math.contains("<mo stretchy=\"true\" form=\"prefix\">(</mo><mtable>")
+    assert math.contains("<mtd columnalign=\"center\" style=\"text-align: center\"><mi>a</mi><mo>+</mo><mi>b</mi></mtd>")
+    assert math.contains("</mtr><mtr>")
+    assert math.contains("</mtable><mo stretchy=\"true\" form=\"postfix\">)</mo>")
+    assert mathml_at("$$\\begin{pmatrix}a\\end{matrix}$$", 0).is_none()
+}

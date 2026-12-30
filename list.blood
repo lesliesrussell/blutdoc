@@ -1,0 +1,116 @@
+namespace blutdoc
+
+fn indentation(line: str) -> u64 {
+    line.len() - line.trim_start().len()
+}
+
+fn read_list(lines: Vec<str>, kind: BlockKind, depth: u64, mut i: u64) -> Block {
+    let indent = indentation(lines[i])
+    let block = Block { kind }
+    let head = lines[i].trim()
+    let delimiter: u8 = head.byte(list_marker(head) - 1)
+    if kind == .OrderedList {
+        block.info = if delimiter == 41 { "OneParen" } else { "Period" }
+        block.level = std.num.parse_u64(head[0..list_marker(head) - 1]) ?? 1
+    }
+
+    while i < lines.len() {
+        let raw = lines[i]
+        let line = raw.trim()
+        let marker = list_marker(line)
+        if marker == 0 || indentation(raw) != indent || block_kind(line) != kind ||
+            (kind == .OrderedList && line.byte(marker - 1) != delimiter) { break }
+
+        let start = indent + marker
+        let content_start = start
+        while content_start < raw.len() && (raw.byte(content_start) == 32 || raw.byte(content_start) == 9) {
+            content_start = content_start + 1
+        }
+        let continuation = std.num.max(start + 1, content_start)
+        let item = raw[content_start..raw.len()].clone()
+        i = i + 1
+        while i < lines.len() {
+            let next = lines[i]
+            let next_trimmed = next.trim()
+            if indentation(next) >= continuation && !next_trimmed.is_empty() {
+                item.push("\n")
+                item.push(next[next.floor_char_boundary(continuation)..next.len()])
+                i = i + 1
+                continue
+            }
+            if next_trimmed.is_empty() {
+                let following = i + 1
+                while following < lines.len() && lines[following].trim().is_empty() { following = following + 1 }
+                if following < lines.len() {
+                    let next_indent = indentation(lines[following])
+                    if next_indent >= continuation {
+                        block.loose = true
+                        item.push("\n")
+                        i = following
+                        continue
+                    }
+                    let next_item = lines[following].trim()
+                    if next_indent == indent && block_kind(next_item) == kind &&
+                        (kind != .OrderedList || next_item.byte(list_marker(next_item) - 1) == delimiter) {
+                        block.loose = true
+                        i = following
+                    }
+                }
+            } else if !item.is_empty() && block_kind(next_trimmed) == .Paragraph {
+                item.push("\n")
+                item.push(next)
+                i = i + 1
+                continue
+            }
+            break
+        }
+        block.items.push(read_blocks(item, depth < 63, depth + 1))
+    }
+    block
+}
+
+fn write_list(block: Block, format: Format, markdown: bool, mut ids: Set<str>, mut notes: NoteState, mut out: str) {
+    let ordered = block.kind == .OrderedList
+    let tag = if ordered { "ol" } else { "ul" }
+    if format == .Html {
+        let start = if ordered && block.level != 1 { " start=\"${block.level}\"" } else { "" }
+        let style = if ordered && !block.html_origin { " type=\"1\"" } else { "" }
+        let task = false
+        for item in block.items {
+            if !item.is_empty() && item[0].task_state > 0 { task = true }
+        }
+        let class = if task { " class=\"task-list\"" } else { "" }
+        out.push("<$tag$start$style$class>\n")
+    }
+    let number = block.level
+    for item in block.items {
+        let content = ""
+        write_blocks(item, format, markdown, !block.loose, mut ids, mut notes, mut content)
+        let task = if item.is_empty() { 0 } else { item[0].task_state }
+        if format == .Html {
+            let end = if content.ends_with("\n") { content.len() - 1 } else { content.len() }
+            let body = content[0..end]
+            if task > 0 { out.push("<li>${dialect_task_html(body, task, block.loose)}</li>\n") }
+            else { out.push("<li>$body</li>\n") }
+        } else {
+            if number != block.level && block.loose { out.push("\n") }
+            let marker = if ordered { "$number.  " } else { "- " }
+            out.push(if content.is_empty() && task == 0 { marker.trim() } else { marker.clone() })
+            if task > 0 {
+                if format == .Markdown { out.push(if task == 2 { "[x] " } else { "[ ] " }) }
+                else { out.push(if task == 2 { "☒ " } else { "☐ " }) }
+            }
+            let first = true
+            for line in content.lines() {
+                if !first && !line.is_empty() {
+                    for _ in 0..marker.len() { out.push(" ") }
+                }
+                first = false
+                out.push("$line\n")
+            }
+            if content.is_empty() { out.push("\n") }
+        }
+        number = number + 1
+    }
+    if format == .Html { out.push("</$tag>\n") }
+}

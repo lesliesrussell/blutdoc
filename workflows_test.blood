@@ -1,0 +1,62 @@
+namespace blutdoc
+
+test "HTML templates support nested conditional lists and separators" {
+    let values: Map<str, str> = Map.new()
+    values.insert("show", "true")
+    let lists: Map<str, Vec<str>> = Map.new()
+    lists.insert("names", ["A", "B & C"])
+    let template = r#"$if(show)$<b>$for(names)$$names$$sep$, $endfor$</b>$else$no$endif$"#
+    assert template_text(template, values, lists, 0) == "<b>A, B & C</b>"
+    values.insert("show", "false")
+    assert template_text(template, values, lists, 0) == "no"
+}
+
+test "notes number repeated references separately and link back" {
+    let notes = NoteState {}
+    let source = extract_notes("A.[^x] B.[^x]\n\n[^x]: *Note*.\n", mut notes)
+    let blocks = read_document(source, true)
+    let html = write_document_notes(blocks, .Html, true, mut notes)
+    assert html.contains("id=\"fnref1\"")
+    assert html.contains("id=\"fnref2\"")
+    assert html.contains("<li id=\"fn2\"><p><em>Note</em>.<a href=\"#fnref2\"")
+}
+
+test "CSV quotes preserve separators newlines and literal Markdown" {
+    let csv = "A,\"B\nC\"\n\"x,y\",\"**not bold**\"\n"
+    let blocks = read_delimited(csv, 44, true)?
+    let html = write_document(blocks, .Html, true)
+    assert html.contains("<th>B<br />\nC</th>")
+    assert html.contains("<td>x,y</td>")
+    assert html.contains("<td>**not bold**</td>")
+}
+
+test "stored ZIP members preserve bytes and missing entries" {
+    let bytes = write_zip([zip_text("one.txt", "first"), zip_text("two.txt", "café")])?
+    assert (read_zip_text(bytes, "two.txt")?) == "café"
+    assert (read_zip_member(bytes, "missing")?).is_none()
+}
+
+test "EPUB navigation and links cross native chapter boundaries" {
+    provide { std.sys.MemFs } {
+        let blocks = read_document("# First\n\nSee [the second chapter](#second).\n\n# Second\n", true)
+        let metadata: Map<str, str> = Map.new()
+        let notes = NoteState {}
+        let bytes = write_epub(blocks, true, metadata, Options {}, mut notes)?
+        assert (read_zip_text(bytes, "mimetype")?) == "application/epub+zip"
+        let first = read_zip_text(bytes, "EPUB/chapter-1.xhtml")?
+        assert first.contains("href=\"chapter-2.xhtml#second\"")
+        assert (read_zip_text(bytes, "EPUB/nav.xhtml")?).contains("href=\"chapter-2.xhtml#second\"")
+        let reopened = read_epub(bytes, mut metadata, "")?
+        assert reopened.len() == 3
+        assert reopened[2].identifier == "second"
+    }
+}
+
+test "ODT reads registered text styles and links" {
+    let content = r#"<office:document-content><office:automatic-styles><style:style style:name="Em" style:family="text"><style:text-properties fo:font-style="italic"/></style:style></office:automatic-styles><office:body><office:text><text:h text:outline-level="2">Title</text:h><text:p>A <text:span text:style-name="Em">word</text:span> and <text:a xlink:href="https://example.org">link</text:a>.</text:p></office:text></office:body></office:document-content>"#
+    let zipped = write_zip([zip_text("content.xml", content)])?
+    let metadata: Map<str, str> = Map.new()
+    let blocks = read_odt(zipped, mut metadata)?
+    let html = write_document(blocks, .Html, true)
+    assert html == "<h2 id=\"title\">Title</h2>\n<p>A <em>word</em> and <a href=\"https://example.org\">link</a>.</p>\n"
+}

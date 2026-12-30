@@ -1,0 +1,751 @@
+namespace blutdoc
+
+struct BibEntry {
+    id: str,
+    kind: str,
+    author: str = "",
+    year: str = "",
+    title: str = "",
+    publisher: str = "",
+    fields: Map<str, str> = Map.new(),
+}
+
+struct BibName {
+    given: str = "",
+    family: str = "",
+    literal: str = "",
+    suffix: str = "",
+}
+
+fn bib_space(text: str, mut i: u64) {
+    while i < text.len() {
+        let byte = text.byte(i)
+        if byte == 37 {
+            i = text.find_from("\n", i + 1) ?? text.len()
+        } else if byte == 32 || byte == 9 || byte == 10 || byte == 13 {
+            i = i + 1
+        } else { break }
+    }
+}
+
+fn bib_token(text: str, mut i: u64) -> str {
+    let start = i
+    while i < text.len() {
+        let byte = text.byte(i)
+        if byte == 32 || byte == 9 || byte == 10 || byte == 13 || byte == 37 || byte == 34 ||
+            byte == 35 || byte == 40 || byte == 41 || byte == 44 || byte == 61 || byte == 123 ||
+            byte == 125 || byte == 64 { break }
+        i = i + 1
+    }
+    text[start..i].clone()
+}
+
+fn bib_group(text: str, mut i: u64, opening: u8, closing: u8) -> Option<str> {
+    let depth: u64 = 0
+    i = i + 1
+    let start = i
+    while i < text.len() {
+        let byte = text.byte(i)
+        if byte == closing && depth == 0 {
+            let value = text[start..i].clone()
+            i = i + 1
+            return .Some(value)
+        }
+        if byte == 92 && i + 1 < text.len() {
+            i = i + 2
+        } else {
+            if byte == 123 || (opening == 40 && byte == opening) { depth = depth + 1 }
+            if (byte == 125 || (opening == 40 && byte == closing)) && depth > 0 { depth = depth - 1 }
+            i = i + 1
+        }
+    }
+    .None
+}
+
+fn bib_term(text: str, macros: Map<str, str>, mut i: u64) -> Option<str> {
+    if i >= text.len() { return .None }
+    let byte = text.byte(i)
+    if byte == 123 { return bib_group(text, mut i, 123, 125) }
+    if byte == 34 { return bib_group(text, mut i, 34, 34) }
+    let token = bib_token(text, mut i)
+    if token.is_empty() { return .None }
+    let key = token.lower()
+    let value = macros.get(key) ?? match key {
+        "jan" => "January",
+        "feb" => "February",
+        "mar" => "March",
+        "apr" => "April",
+        "may" => "May",
+        "jun" => "June",
+        "jul" => "July",
+        "aug" => "August",
+        "sep" => "September",
+        "oct" => "October",
+        "nov" => "November",
+        "dec" => "December",
+        _ => token.clone(),
+    }
+    .Some(value)
+}
+
+fn bib_value(text: str, macros: Map<str, str>, mut i: u64) -> Option<str> {
+    let result = ""
+    while true {
+        bib_space(text, mut i)
+        let .Some(term) = bib_term(text, macros, mut i) else { return .None }
+        result.push(term)
+        bib_space(text, mut i)
+        if i == text.len() || text.byte(i) != 35 { return .Some(result) }
+        i = i + 1
+    }
+    .None
+}
+
+fn bib_word_delimiter(byte: u8) -> bool {
+    byte == 32 || byte == 9 || byte == 10 || byte == 13 || byte == 126 || byte == 58
+}
+
+fn bib_cleanup(text: str, sentence_case: bool) -> str {
+    let result = ""
+    let nesting: u64 = 0
+    let space = false
+    let sentence = true
+    let word_start = true
+    let lower_word = false
+    let i: u64 = 0
+    while i < text.len() {
+        let byte = text.byte(i)
+        if byte == 123 { nesting = nesting + 1; i = i + 1; continue }
+        if byte == 125 {
+            if nesting > 0 { nesting = nesting - 1 }
+            i = i + 1
+            continue
+        }
+        if byte == 92 && i + 1 < text.len() {
+            let escaped = text.byte(i + 1)
+            if escaped == 38 || escaped == 37 || escaped == 35 || escaped == 95 || escaped == 36 {
+                i = i + 1
+            }
+        }
+        if byte == 32 || byte == 9 || byte == 10 || byte == 13 || byte == 126 {
+            space = !result.is_empty()
+            word_start = true
+            lower_word = false
+            i = i + 1
+            continue
+        }
+        if space { result.push(" "); space = false }
+        let end = i + 1
+        while end < text.len() && !text.is_char_boundary(end) { end = end + 1 }
+        let character = text[i..end]
+        let letter = character.lower() != character.upper()
+        if sentence_case && word_start && letter {
+            let word_end = end
+            while word_end < text.len() && !bib_word_delimiter(text.byte(word_end)) {
+                word_end = word_end + 1
+            }
+            let rest = text[end..word_end]
+            lower_word = !sentence && nesting == 0 && rest == rest.lower()
+            if sentence && nesting == 0 { result.push(character.upper()) }
+            else if lower_word { result.push(character.lower()) }
+            else { result.push(character) }
+        } else if sentence_case && lower_word && nesting == 0 {
+            result.push(character.lower())
+        } else { result.push(character) }
+        if letter { sentence = false; word_start = false }
+        if byte == 58 { sentence = true; word_start = true; lower_word = false }
+        i = end
+    }
+    result
+}
+
+fn bibtex_entry(id: str, kind: str, fields: Map<str, str>) -> BibEntry {
+    let values = fields.clone()
+    for key in [("journal", "journaltitle"), ("address", "location"), ("number", "issue")] {
+        if !values.contains(key.0) && values.get_view(key.1) is .Some(value) {
+            let copy = value.to_owned()
+            values.insert(key.0.clone(), move copy)
+        }
+    }
+    let date = (values.get("date") ?? "").split("-")
+    let year = values.get("year") ?? (date.get(0) ?? "")
+    BibEntry {
+        id: id.clone(),
+        kind: kind.clone(),
+        author: fields.get("author") ?? "",
+        year,
+        title: bib_cleanup(fields.get("title") ?? "", false),
+        publisher: bib_cleanup(fields.get("publisher") ?? "", false),
+        fields: move values,
+    }
+}
+
+fn read_bibtex(source: str) -> Map<str, BibEntry> {
+    read_bib_source(source, false)
+}
+
+fn read_biblatex(source: str) -> Map<str, BibEntry> {
+    read_bib_source(source, true)
+}
+
+fn read_bib_source(source: str, latex: bool) -> Map<str, BibEntry> {
+    let entries: Map<str, BibEntry> = Map.new()
+    let macros: Map<str, str> = Map.new()
+    let i: u64 = 0
+    while i < source.len() {
+        let byte = source.byte(i)
+        if byte == 37 { bib_space(source, mut i); continue }
+        i = i + 1
+        if byte != 64 { continue }
+        bib_space(source, mut i)
+        let kind = bib_token(source, mut i).lower()
+        bib_space(source, mut i)
+        if i >= source.len() { break }
+        let delimiter = source.byte(i)
+        if delimiter != 123 && delimiter != 40 { continue }
+        let end: u8 = if delimiter == 123 { 125 } else { 41 }
+        if kind == "comment" || kind == "preamble" {
+            let _ = bib_group(source, mut i, delimiter, end)
+            continue
+        }
+        i = i + 1
+        bib_space(source, mut i)
+        let id = if kind == "string" { "" } else { bib_token(source, mut i) }
+        bib_space(source, mut i)
+        if kind != "string" && i < source.len() && source.byte(i) == 44 { i = i + 1 }
+        let fields: Map<str, str> = Map.new()
+        let closed = false
+        while i < source.len() {
+            bib_space(source, mut i)
+            if i >= source.len() { break }
+            if source.byte(i) == end { i = i + 1; closed = true; break }
+            let name = bib_token(source, mut i).lower()
+            bib_space(source, mut i)
+            if name.is_empty() || i == source.len() || source.byte(i) != 61 { break }
+            i = i + 1
+            let .Some(value) = bib_value(source, macros, mut i) else { break }
+            fields.insert(move name, move value)
+            if i < source.len() && source.byte(i) == 44 { i = i + 1 }
+            else if i == source.len() || source.byte(i) != end { break }
+        }
+        if !closed { continue }
+        if kind == "string" {
+            for key in fields.keys_view() { macros.insert(key.clone(), fields.get(key) ?? "") }
+        } else if !id.is_empty() {
+            entries.insert(id.clone(), bibtex_entry(id, kind, fields))
+        }
+    }
+    let merged: Map<str, BibEntry> = Map.new()
+    for key in entries.keys_view() {
+        if entries.get_view(key) is .Some(entry) {
+            let fields = bib_inherited_fields(entry, entries, latex)
+            merged.insert(key.clone(), bibtex_entry(entry.id, entry.kind, fields))
+        }
+    }
+    merged
+}
+
+fn bib_inherited_fields(entry: BibEntry, entries: Map<str, BibEntry>, latex: bool) -> Map<str, str> {
+    let fields = entry.fields.clone()
+    let parent = entry.fields.get("crossref") ?? ""
+    let seen: Set<str> = Set.new()
+    let _ = seen.insert(entry.id.clone())
+    while !parent.is_empty() && seen.insert(parent.clone()) {
+        let .Some(record) = entries.get_view(parent) else { break }
+        if latex && (entry.kind == "inbook" || entry.kind == "incollection" ||
+            entry.kind == "inproceedings" || entry.kind == "conference") &&
+            !fields.contains("booktitle") && !record.title.is_empty() {
+            fields.insert("booktitle", bib_cleanup(record.fields.get("title") ?? record.title, true))
+        }
+        for key in ["year", "month", "day", "date", "editor", "publisher", "address",
+            "institution", "school", "series", "volume", "number", "edition"] {
+            if !fields.contains(key) && record.fields.get_view(key) is .Some(value) {
+                fields.insert(key.clone(), value.to_owned())
+            }
+        }
+        parent = record.fields.get("crossref") ?? ""
+    }
+    fields
+}
+
+fn bib_person(text: str) -> BibName {
+    let name = text.trim()
+    if name.starts_with("{") && name.ends_with("}") {
+        return BibName { literal: bib_cleanup(name, false) }
+    }
+    let parts = name.split(",")
+    if parts.len() >= 2 {
+        let family = bib_cleanup(parts[0], false)
+        let given = bib_cleanup(parts[parts.len() - 1], false)
+        let suffix = if parts.len() == 3 { bib_cleanup(parts[1], false) } else { "" }
+        return BibName { given, family, suffix }
+    }
+    let words = bib_cleanup(name, false).split(" ")
+    if words.len() <= 1 { return BibName { family: bib_cleanup(name, false) } }
+    let family_start = words.len() - 1
+    for i in 1..family_start {
+        let word = words[i]
+        if !word.is_empty() && word.lower() == word && word.upper() != word {
+            family_start = i
+            break
+        }
+    }
+    BibName {
+        family: std.text.join(words.slice(family_start, words.len()), " "),
+        given: std.text.join(words.slice(0, family_start), " "),
+    }
+}
+
+fn bib_names(text: str) -> Vec<BibName> {
+    let names: Vec<BibName> = []
+    let i: u64 = 0
+    let start: u64 = 0
+    let depth: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == 123 { depth = depth + 1 }
+        if b == 125 && depth > 0 { depth = depth - 1 }
+        if depth == 0 && (b == 32 || b == 9 || b == 10 || b == 13) &&
+            i + 4 < text.len() && text[i + 1..text.len()].starts_with("and") &&
+            bib_word_delimiter(text.byte(i + 4)) && text.byte(i + 4) != 58 && text.byte(i + 4) != 126 {
+            names.push(bib_person(text[start..i]))
+            i = i + 5
+            start = i
+        } else { i = i + 1 }
+    }
+    if start < text.len() { names.push(bib_person(text[start..text.len()])) }
+    names
+}
+
+fn bib_csl_kind(kind: str) -> str {
+    match kind {
+        "article" => "article-journal",
+        "book" | "booklet" | "manual" | "proceedings" => "book",
+        "inbook" | "incollection" => "chapter",
+        "inproceedings" | "conference" => "paper-conference",
+        "mastersthesis" | "phdthesis" | "thesis" => "thesis",
+        "techreport" | "report" => "report",
+        "online" | "electronic" | "www" => "webpage",
+        "unpublished" => "manuscript",
+        _ => "",
+    }
+}
+
+fn bib_kind(csl: str) -> str {
+    match csl {
+        "article-journal" | "article-magazine" | "article-newspaper" => "article",
+        "book" => "book",
+        "chapter" => "incollection",
+        "paper-conference" => "inproceedings",
+        "thesis" => "phdthesis",
+        "report" => "techreport",
+        "webpage" => "online",
+        "manuscript" => "unpublished",
+        _ => "misc",
+    }
+}
+
+fn bib_keys() -> Vec<(str, str)> {
+    [
+        ("doi", "DOI"), ("isbn", "ISBN"), ("issn", "ISSN"), ("url", "URL"),
+        ("abstract", "abstract"), ("series", "collection-title"), ("edition", "edition"),
+        ("number", "issue"), ("keywords", "keyword"), ("language", "language"),
+        ("note", "note"), ("pages", "page"), ("publisher", "publisher"),
+        ("address", "publisher-place"), ("shorttitle", "title-short"), ("volume", "volume"),
+    ]
+}
+
+fn csl_scalar(cursor: std.json.Cursor) -> str {
+    try { cursor.as_str()? } catch {
+        _ => {
+            try {
+                let number = cursor.as_i64()?
+                "$number"
+            } catch { _ => "" }
+        },
+    }
+}
+
+fn csl_field(cursor: std.json.Cursor, name: str) -> str {
+    try { csl_scalar(cursor.field(name)?) } catch { _ => "" }
+}
+
+fn csl_people(cursor: std.json.Cursor) -> str fails { std.json.Bad } {
+    let people = cursor
+    let names: Vec<str> = []
+    while people.next_elem()? is .Some(person) {
+        let literal = csl_field(person, "literal")
+        if !literal.is_empty() {
+            names.push("{$literal}")
+            continue
+        }
+        let given = csl_field(person, "given")
+        let family = csl_field(person, "family")
+        let suffix = csl_field(person, "suffix")
+        let particle = csl_field(person, "non-dropping-particle")
+        let dropping = csl_field(person, "dropping-particle")
+        let last = if particle.is_empty() { family.clone() } else { "$particle $family" }
+        let first = if dropping.is_empty() { given.clone() } else { "$given $dropping" }
+        if last.is_empty() { names.push(first.trim()) }
+        else if !suffix.is_empty() { names.push("$last, $suffix, $first") }
+        else if !first.is_empty() { names.push("$last, $first") }
+        else { names.push(move last) }
+    }
+    std.text.join(names, " and ")
+}
+
+fn read_csl_json(source: str) -> Map<str, BibEntry> fails { UsageError } {
+    let result: Map<str, BibEntry> = Map.new()
+    try {
+        let docs = std.json.Cursor.new(std.bytes.of_str(source))
+        let .Some(doc) = docs.next_doc()? else { return result }
+        let entries = doc
+        while entries.next_elem()? is .Some(entry) {
+            let id = csl_field(entry, "id")
+            if id.is_empty() { continue }
+            let csl = csl_field(entry, "type")
+            let kind = bib_kind(csl)
+            let fields: Map<str, str> = Map.new()
+            fields.insert("csl-type", csl.clone())
+            let title = csl_field(entry, "title")
+            fields.insert("title", move title)
+            let container = csl_field(entry, "container-title")
+            if !container.is_empty() {
+                fields.insert(if kind == "article" { "journal" } else { "booktitle" }, move container)
+            }
+            for key in bib_keys() {
+                let value = csl_field(entry, key.1)
+                if !value.is_empty() { fields.insert(key.0.clone(), move value) }
+            }
+            for role in ["author", "editor", "translator"] {
+                if entry.get_field(role)? is .Some(people) {
+                    fields.insert(role.clone(), csl_people(people)?)
+                }
+            }
+            if entry.get_field("issued")? is .Some(issued) {
+                if issued.get_field("date-parts")? is .Some(parts) {
+                    let values = parts
+                    if values.next_elem()? is .Some(date) {
+                        let year = try { csl_scalar(date.index(0)?) } catch { _ => "" }
+                        let month = try { csl_scalar(date.index(1)?) } catch { _ => "" }
+                        let day = try { csl_scalar(date.index(2)?) } catch { _ => "" }
+                        if !year.is_empty() { fields.insert("year", move year) }
+                        if !month.is_empty() { fields.insert("month", move month) }
+                        if !day.is_empty() { fields.insert("day", move day) }
+                    } else {
+                        fields.insert("ris-date", "unknown")
+                    }
+                }
+            }
+            result.insert(id.clone(), bibtex_entry(id, kind, fields))
+        }
+        result
+    } catch {
+        _ => fail UsageError { message: "invalid CSL JSON bibliography" },
+    }
+}
+
+fn bib_field(mut out: std.bytes.Bytes, key: str, value: str, mut first: bool) {
+    if value.is_empty() { return }
+    json_separator(mut out, mut first)
+    std.json.push_str(mut out, key)
+    out.push_str(":")
+    std.json.push_str(mut out, value)
+}
+
+fn bib_csl_names(mut out: std.bytes.Bytes, role: str, names: Vec<BibName>, mut first: bool) {
+    if names.is_empty() { return }
+    json_separator(mut out, mut first)
+    std.json.push_str(mut out, role)
+    out.push_str(":[")
+    let first_name = true
+    for name in names {
+        json_separator(mut out, mut first_name)
+        out.push_str("{")
+        let first_part = true
+        if !name.literal.is_empty() {
+            bib_field(mut out, "literal", name.literal, mut first_part)
+        } else {
+            bib_field(mut out, "family", name.family, mut first_part)
+            bib_field(mut out, "given", name.given, mut first_part)
+            bib_field(mut out, "suffix", name.suffix, mut first_part)
+        }
+        out.push_str("}")
+    }
+    out.push_str("]")
+}
+
+fn bib_month(value: str) -> u64 {
+    let months = ["january", "february", "march", "april", "may", "june",
+        "july", "august", "september", "october", "november", "december"]
+    let lower = value.lower()
+    for i in 0..months.len() {
+        if lower == months[i] || lower == months[i][0..3] { return i + 1 }
+    }
+    std.num.parse_u64(value) ?? 0
+}
+
+fn bib_csl_date(mut out: std.bytes.Bytes, entry: BibEntry, mut first: bool) {
+    let date = (entry.fields.get("date") ?? "").split("-")
+    let year = if entry.year.is_empty() { std.num.parse_i64(date.get(0) ?? "") ?? 0 } else { std.num.parse_i64(entry.year) ?? 0 }
+    if year == 0 {
+        if entry.fields.contains("ris-date") {
+            json_separator(mut out, mut first)
+            out.push_str("\"issued\":{\"date-parts\":[]}")
+        }
+        return
+    }
+    let month = if date.len() >= 2 { std.num.parse_u64(date[1]) ?? 0 } else { bib_month(entry.fields.get("month") ?? "") }
+    let day = if date.len() >= 3 { std.num.parse_u64(date[2]) ?? 0 } else { std.num.parse_u64(entry.fields.get("day") ?? "") ?? 0 }
+    json_separator(mut out, mut first)
+    out.push_str("\"issued\":{\"date-parts\":[[$year")
+    if month > 0 && month <= 12 {
+        out.push_str(",$month")
+        if day > 0 && day <= 31 { out.push_str(",$day") }
+    }
+    out.push_str("]]}")
+}
+
+fn write_csl_json(entries: Map<str, BibEntry>) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("[")
+    let first_entry = true
+    for id in entries.keys_view() {
+        let .Some(entry) = entries.get_view(id) else { continue }
+        json_separator(mut out, mut first_entry)
+        out.push_str("{")
+        let first = true
+        for pair in bib_keys() {
+            let value = if pair.0 == "publisher" { entry.fields.get("publisher") ?? (entry.fields.get("howpublished") ?? "") }
+                else { entry.fields.get(pair.0) ?? "" }
+            let clean = bib_cleanup(value, false)
+            let result = if pair.0 == "pages" { clean.replace("--", "-") } else { move clean }
+            bib_field(mut out, pair.1, result, mut first)
+        }
+        for role in ["author", "editor", "translator"] {
+            bib_csl_names(mut out, role, bib_names(entry.fields.get(role) ?? ""), mut first)
+        }
+        let container = entry.fields.get("journal") ?? (entry.fields.get("booktitle") ?? "")
+        bib_field(mut out, "container-title", bib_cleanup(container, false), mut first)
+        json_separator(mut out, mut first)
+        out.push_str("\"id\":")
+        std.json.push_str(mut out, entry.id)
+        bib_csl_date(mut out, entry, mut first)
+        let csl = entry.fields.lookup("csl-type")
+        let title = bib_cleanup(entry.fields.get("title") ?? "", csl.is_none())
+        let subtitle = bib_cleanup(entry.fields.get("subtitle") ?? "", true)
+        if subtitle.is_empty() {
+            bib_field(mut out, "title", title, mut first)
+            let colon = title.find(":") ?? title.len()
+            if colon < title.len() && csl.is_none() && !entry.fields.contains("shorttitle") {
+                bib_field(mut out, "title-short", title[0..colon].trim(), mut first)
+            }
+        } else {
+            bib_field(mut out, "title", "$title: $subtitle", mut first)
+            if !entry.fields.contains("shorttitle") { bib_field(mut out, "title-short", title, mut first) }
+        }
+        json_separator(mut out, mut first)
+        out.push_str("\"type\":")
+        std.json.push_str(mut out, csl ?? bib_csl_kind(entry.kind))
+        out.push_str("}")
+    }
+    out.push_str("]")
+    let data = out.to_str() ?? "[]"
+    let formatted = std.json.format_pretty(data) ?? data
+    "$formatted\n"
+}
+
+fn bib_name_source(names: Vec<BibName>) -> str {
+    let formatted: Vec<str> = []
+    for name in names {
+        let family = name.family
+        let given = name.given
+        let suffix = name.suffix
+        let form = if !name.literal.is_empty() { "{${name.literal}}" }
+            else if !suffix.is_empty() { "$family, $suffix, $given" }
+            else if !family.is_empty() && !given.is_empty() { "$family, $given" }
+            else { "$family$given" }
+        formatted.push(move form)
+    }
+    std.text.join(formatted, " and ")
+}
+
+fn bib_output_field(entry: BibEntry, key: str) -> str {
+    let value = entry.fields.get(key) ?? ""
+    match key {
+        "author" | "editor" | "translator" => bib_name_source(bib_names(value)),
+        "publisher" => if value.is_empty() { entry.fields.get("howpublished") ?? "" } else { move value },
+        "title" => {
+            let title = value.replace("{", "{{").replace("}", "}}")
+            let subtitle = entry.fields.get("subtitle") ?? ""
+            if subtitle.is_empty() { move title } else { "$title: $subtitle" }
+        },
+        "pages" => value.replace("--", "-"),
+        _ => move value,
+    }
+}
+
+fn write_bibtex(entries: Map<str, BibEntry>) -> str {
+    write_bib_entries(entries, false)
+}
+
+fn write_biblatex(entries: Map<str, BibEntry>) -> str {
+    write_bib_entries(entries, true)
+}
+
+fn bib_iso_part(value: u64) -> str {
+    if value < 10 { "0$value" } else { "$value" }
+}
+
+fn bib_latex_date(entry: BibEntry) -> str {
+    if entry.fields.lookup("date") is .Some(date) { return date.clone() }
+    let year = entry.year
+    if year.is_empty() { return "" }
+    let month = bib_month(entry.fields.get("month") ?? "")
+    if month == 0 || month > 12 { return year.clone() }
+    let day = std.num.parse_u64(entry.fields.get("day") ?? "") ?? 0
+    let date = "$year-${bib_iso_part(month)}"
+    if day > 0 && day <= 31 { "$date-${bib_iso_part(day)}" } else { move date }
+}
+
+fn write_bib_entries(entries: Map<str, BibEntry>, latex: bool) -> str {
+    let output = ""
+    for id in entries.keys_view() {
+        let .Some(entry) = entries.get_view(id) else { continue }
+        if !output.is_empty() { output.push("\n") }
+        output.push("@${entry.kind}{$id")
+        for key in ["author", "editor", "translator", "publisher", "title", "journal", "booktitle",
+            "series", "edition", "volume", "number", "pages", "year", "month", "address",
+            "type", "institution", "school", "note", "doi", "isbn", "issn", "url", "abstract"] {
+            if latex && key == "month" { continue }
+            if latex && key == "year" {
+                let date = bib_latex_date(entry)
+                if !date.is_empty() { output.push(",\n  date = {$date}") }
+                continue
+            }
+            let value = if key == "year" { entry.year.clone() } else { bib_output_field(entry, key) }
+            if value.is_empty() { continue }
+            let month = if key == "month" { bib_month(value) } else { 0 }
+            if month >= 1 && month <= 12 {
+                let months = ["jan", "feb", "mar", "apr", "may", "jun",
+                    "jul", "aug", "sep", "oct", "nov", "dec"]
+                output.push(",\n  month = ${months[month - 1]}")
+            } else {
+                output.push(",\n  $key = {$value}")
+            }
+        }
+        output.push("\n}")
+    }
+    if !output.is_empty() { output.push("\n") }
+    output
+}
+
+fn ris_csl_type(kind: str) -> str {
+    match kind {
+        "JOUR" | "JFULL" | "EJOUR" => "article-journal",
+        "MGZN" => "article-magazine",
+        "NEWS" => "article-newspaper",
+        "BOOK" | "EBOOK" | "EDBOOK" => "book",
+        "CHAP" | "ECHAP" => "chapter",
+        "CONF" | "CPAPER" => "paper-conference",
+        "THES" => "thesis",
+        "RPRT" => "report",
+        "ELEC" | "BLOG" | "WEB" => "webpage",
+        "UNPB" => "manuscript",
+        "DATA" => "dataset",
+        "COMP" => "software",
+        _ => "",
+    }
+}
+
+fn ris_name(raw: str) -> str {
+    let parts = raw.split(",")
+    if parts.len() == 3 {
+        let last = parts[0].trim()
+        let first = parts[1].trim()
+        let suffix = parts[2].trim()
+        "$last, $suffix, $first"
+    } else { raw.clone() }
+}
+
+fn ris_record(tags: Map<str, str>, authors: Vec<str>, editors: Vec<str>, years: Vec<str>) -> BibEntry {
+    let kind = ris_csl_type(tags.get("TY") ?? "")
+    let fields: Map<str, str> = Map.new()
+    fields.insert("csl-type", kind.clone())
+    let author = std.text.join(authors, " and ")
+    fields.insert("author", author.clone())
+    fields.insert("editor", std.text.join(editors, " and "))
+    let year = years.get(0) ?? ""
+    if !year.is_empty() {
+        let date = std.num.parse_u64(year) ?? 0
+        if date == 0 { fields.insert("ris-date", year.clone()) }
+        else { fields.insert("year", year.clone()) }
+    }
+    let title = tags.get("TI") ?? (tags.get("T1") ?? (tags.get("CT") ?? ""))
+    fields.insert("title", move title)
+    let container = tags.get("JO") ?? (tags.get("JF") ?? (tags.get("T2") ?? (tags.get("BT") ?? "")))
+    fields.insert(if kind == "article-journal" { "journal" } else { "booktitle" }, move container)
+    let first = tags.get("SP") ?? ""
+    let last = tags.get("EP") ?? ""
+    if !first.is_empty() { fields.insert("pages", if last.is_empty() { first.clone() } else { "$first-$last" }) }
+    for pair in [("PB", "publisher"), ("CY", "address"), ("DO", "doi"), ("UR", "url"), ("VL", "volume"),
+        ("IS", "number"), ("AB", "abstract"), ("N1", "note"), ("ET", "edition")] {
+        let value = tags.get(pair.0) ?? ""
+        if !value.is_empty() { fields.insert(pair.1.clone(), move value) }
+    }
+    let standard_id = tags.get("SN") ?? ""
+    if !standard_id.is_empty() {
+        fields.insert(if kind == "article-journal" { "issn" } else { "isbn" }, move standard_id)
+    }
+    let id = tags.get("ID") ?? ""
+    if id.is_empty() && !authors.is_empty() {
+        let raw = authors[0].split(",")
+        let last_name = if raw.len() == 1 { bib_person(authors[0]).family } else { raw[0].trim() }
+        id = "$last_name${if year.is_empty() { "" } else { "_$year" }}"
+    }
+    bibtex_entry(id, bib_kind(kind), fields)
+}
+
+fn read_ris(source: str) -> Map<str, BibEntry> {
+    let entries: Map<str, BibEntry> = Map.new()
+    let tags: Map<str, str> = Map.new()
+    let authors: Vec<str> = []
+    let editors: Vec<str> = []
+    let years: Vec<str> = []
+    let previous = ""
+    for line in source.lines() {
+        if line.len() < 5 || !line.is_char_boundary(2) || !line[2..line.len()].starts_with("  -") {
+            let old = tags.get(previous) ?? ""
+            let next = line.trim()
+            if !old.is_empty() && !next.is_empty() { tags.insert(previous.clone(), "$old $next") }
+            continue
+        }
+        let tag = line[0..2].clone()
+        let value = line[5..line.len()].trim()
+        match tag {
+            "TY" => {
+                tags = Map.new()
+                authors.clear()
+                editors.clear()
+                years.clear()
+                tags.insert("TY", value.clone())
+            },
+            "ER" => {
+                if tags.contains("TY") {
+                    let record = ris_record(tags, authors, editors, years)
+                    let key = record.id.clone()
+                    let index: u64 = 1
+                    while entries.contains(key) { key = "${record.id}-$index"; index = index + 1 }
+                    entries.insert(move key, move record)
+                    tags = Map.new()
+                }
+            },
+            "AU" | "A1" => authors.push(ris_name(value)),
+            "ED" | "A2" => editors.push(ris_name(value)),
+            "PY" | "Y1" => years.push(value.clone()),
+            _ => tags.insert(tag.clone(), value.clone()),
+        }
+        previous = move tag
+    }
+    entries
+}

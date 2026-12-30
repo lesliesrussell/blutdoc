@@ -1,0 +1,114 @@
+namespace blutdoc
+
+struct TocEntry {
+    level: u64,
+    id: str,
+    label: str,
+    number: str,
+}
+
+fn assign_heading_ids(mut blocks: Vec<Block>, mut ids: Set<str>) {
+    for block in mut blocks {
+        if block.kind == .Heading && !block.omit_auto_id {
+            let title = std.text.join(block.lines, " ")
+            let base = if block.identifier.is_empty() { heading_id(inline_text(title, false, 0)) }
+                else { block.identifier.clone() }
+            let id = base.clone()
+            let suffix: u64 = 1
+            while !block.explicit_id && ids.contains(id) {
+                id = "$base-$suffix"
+                suffix = suffix + 1
+            }
+            block.identifier = id.clone()
+            let _ = ids.insert(move id)
+        }
+        assign_heading_ids(mut block.children, mut ids)
+        for item in mut block.items { assign_heading_ids(mut item, mut ids) }
+    }
+}
+
+fn section_entries(mut blocks: Vec<Block>, options: Options) -> Vec<TocEntry> {
+    let entries: Vec<TocEntry> = []
+    let lowest: u64 = 6
+    for block in blocks {
+        if block.kind == .Heading { lowest = std.num.min(lowest, block.level) }
+    }
+    let count: Vec<i64> = Vec.filled(6, 0)
+    for i in 0..options.number_offset.len() { count[i] = options.number_offset[i] }
+    for block in mut blocks {
+        if block.kind != .Heading { continue }
+        let at = block.level - lowest
+        if !block.classes.contains("unnumbered") {
+            count[at] = count[at] + 1
+            for i in at + 1..count.len() { count[i] = 0 }
+        }
+        let number = ""
+        if options.number_sections && !block.classes.contains("unnumbered") {
+            for i in 0..at + 1 {
+                if i > 0 { number.push(".") }
+                number.push("${count[i]}")
+            }
+            block.section_number = number.clone()
+        }
+        if options.toc && block.level <= options.toc_depth && !block.identifier.is_empty() && !block.classes.contains("unlisted") {
+            let label = html_without_anchors(inline_text(std.text.join(block.lines, " "), true, 0))
+            entries.push(TocEntry { level: block.level, id: block.identifier.clone(), label, number })
+        }
+    }
+    entries
+}
+
+fn html_without_anchors(text: str) -> str {
+    let result = ""
+    let cursor: u64 = 0
+    while cursor < text.len() {
+        let start = text.find_from("<a ", cursor) ?? text.len()
+        result.push(text[cursor..start])
+        if start == text.len() { break }
+        let end = text.find_from(">", start + 3) ?? text.len()
+        if end == text.len() { break }
+        cursor = end + 1
+    }
+    result.replace("</a>", "")
+}
+
+fn toc_list(entries: Vec<TocEntry>, mut i: u64, floor: u64, prefix: str, mut output: str) {
+    output.push("<ul>\n")
+    while i < entries.len() && entries[i].level > floor {
+        let entry = entries[i]
+        let level = entry.level
+        let id = html_escape(entry.id)
+        let number = entry.number
+        let label = if number.is_empty() { "" } else { "<span class=\"toc-section-number\">$number</span> " }
+        output.push("<li><a href=\"#$prefix$id\" id=\"${prefix}toc-$id\">$label${entry.label}</a>")
+        i = i + 1
+        if i < entries.len() && entries[i].level > level {
+            output.push("\n")
+            toc_list(entries, mut i, level, prefix, mut output)
+        }
+        output.push("</li>\n")
+    }
+    output.push(if floor == 0 { "</ul>\n" } else { "</ul>" })
+}
+
+fn write_sections(blocks: Vec<Block>, markdown: bool, mut ids: Set<str>, mut notes: NoteState, mut out: str) {
+    let levels: Vec<u64> = []
+    for block in blocks {
+        let copy = block.clone()
+        if block.kind == .Heading {
+            let level = block.level
+            while !levels.is_empty() && levels[levels.len() - 1] >= level {
+                let _ = levels.pop() ?? 0
+                out.push("</section>\n")
+            }
+            levels.push(level)
+            let id = html_escape(block.identifier)
+            let number = block.section_number
+            let attr = if number.is_empty() { "" } else { " data-number=\"$number\"" }
+            out.push("<section id=\"$id\"${html_block_attributes(block, "level$level")}$attr>\n")
+            copy.section_header = true
+        }
+        write_blocks([move copy], .Html, markdown, false, mut ids, mut notes, mut out)
+    }
+    for _ in levels { out.push("</section>\n") }
+}

@@ -1,0 +1,29 @@
+namespace blutdoc
+
+test "HTML entities decode named references case-sensitively" {
+    assert decode_entity("amp") == .Some("&")
+    assert decode_entity("AMP") == .Some("&")
+    assert decode_entity("Amp") == .None
+    assert decode_entity("CounterClockwiseContourIntegral") == .Some("∳")
+    assert decode_entity("NotEqualTilde") == .Some("≂̸")
+    assert decode_entity("NewLine") == .Some("\n")
+    assert decode_entity("verbar") == .Some("|")
+    assert decode_entity("dollar") == .Some(std.text.from_utf8_slice([36]) ?? "")
+    assert decode_entity("DoesNotExist") == .None
+}
+
+test "HTML entities decode decimal and hexadecimal Unicode scalar values" {
+    assert decode_entity("#38") == .Some("&")
+    assert decode_entity("#xA9") == .Some("©")
+    assert decode_entity("#x2026") == .Some("…")
+    assert decode_entity("#X1F680") == .Some("🚀")
+    assert decode_entity("#x80") == .Some("")
+    assert decode_entity("#000000000000000000000000065") == .Some("A")
+    assert decode_entity("#0") == .Some("�")
+    assert decode_entity("#xD800") == .Some("�")
+    assert decode_entity("#x110000") == .Some("�")
+    assert decode_entity("#99999999999999999999999999999999") == .Some("�")
+    assert decode_entity("#x") == .None
+    assert decode_entity("#x110000g") == .None
+    assert decode_entity("#123x") == .None
+}
