@@ -3,75 +3,12 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="description" content="blutdoc is a native Blood document converter with a growing set of Pandoc-compatible formats and options.">
-  <title>blutdoc — Document conversion in Blood</title>
+  <title>pandoc in blood</title>
   <link rel="stylesheet" href="style.css">
 </head>
 <body>
-  <header class="site-header frame">
-    <a class="wordmark" href="./"><span aria-hidden="true">◆</span> blutdoc</a>
-    <nav aria-label="Main navigation">
-      <a href="#formats">Formats</a>
-      <a href="#start">Get started</a>
-      <a href="https://github.com/lesliesrussell/blutdoc">GitHub ↗</a>
-    </nav>
-  </header>
-
-  <main class="frame">
-    <section class="hero" aria-labelledby="title">
-      <div>
-        <p class="label">A native Blood CLI</p>
-        <h1 id="title">Documents <em>in motion.</em></h1>
-        <p class="intro">Convert Markdown, HTML, Word documents, notebooks, and more from the terminal. blutdoc runs independently of Pandoc and tests its growing compatibility against it.</p>
-        <div class="actions">
-          <a class="button" href="#start">Get started <span aria-hidden="true">↓</span></a>
-          <a href="https://github.com/lesliesrussell/blutdoc">View source ↗</a>
-        </div>
-      </div>
-      <figure class="demo">
-        <figcaption>Markdown → HTML</figcaption>
-        <div class="demo-code">
-          <p class="language">notes.md</p>
-          <pre><code><span class="accent"># Field notes</span>
-
-A <span class="accent">**short**</span> example.</code></pre>
-          <p class="language">Terminal</p>
-          <pre><code>./blutdoc -o notes.html notes.md</code></pre>
-        </div>
-        <div class="preview">
-          <p class="language">notes.html</p>
-          <p class="sample-heading">Field notes</p>
-          <p>A <strong>short</strong> example.</p>
-        </div>
-      </figure>
-    </section>
-
-    <section id="formats" class="section">
-      <h2>Formats</h2>
-      <div class="formats">
-        <div><h3>Read and write</h3><p>Markdown, CommonMark, CommonMark X, GFM, HTML, DOCX, EPUB, ODT, Jupyter Notebooks, Pandoc JSON, LaTeX, Org, reStructuredText, BibTeX, BibLaTeX, CSL JSON, and plain text.</p></div>
-        <div><h3>Additional inputs</h3><p>CSV, TSV, and RIS.</p></div>
-        <div><h3>Additional outputs</h3><p>PDF, Typst, man pages, and RTF.</p></div>
-      </div>
-      <p class="note">Format support is partial. See the <a href="https://github.com/lesliesrussell/blutdoc/blob/master/parity-fixtures/COMPATIBILITY.md">compatibility matrix</a> for tested behavior and remaining gaps.</p>
-    </section>
-
-    <section id="start" class="section start">
-      <div>
-        <h2>Get started</h2>
-        <p>Install <a href="https://blood-lang.org/">Blood</a>, then clone and build blutdoc. Use an output extension to select a writer or pass <code>-t</code> explicitly.</p>
-      </div>
-      <pre><code>git clone https://github.com/lesliesrussell/blutdoc.git
-cd blutdoc
-blood build
-./blutdoc -o notes.pdf notes.md
-./blutdoc --list-output-formats</code></pre>
-    </section>
+  <main>
+    <h1>pandoc <em>in blood</em></h1>
   </main>
-
-  <footer class="frame site-footer">
-    <span>blutdoc</span>
-    <a href="https://github.com/lesliesrussell/blutdoc/blob/master/README.md">Documentation ↗</a>
-  </footer>
 </body>
 </html>
